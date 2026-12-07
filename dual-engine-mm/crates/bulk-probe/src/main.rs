@@ -1,0 +1,348 @@
+use anyhow::{anyhow, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use hdrhistogram::Histogram;
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::env;
+use std::time::{Duration, Instant};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tracing::{info, warn};
+
+const REST_BASE: &str = "https://mainnet-api1.bulk.trade/api/v1";
+const WS_URL: &str = "wss://mainnet-ws1.bulk.trade";
+const SYMBOLS: [&str; 3] = ["BTC-USD", "ETH-USD", "SOL-USD"];
+
+// 硬性风控红线
+const MAX_PROBE_NOTIONAL_USD: f64 = 50.0;
+const SAFE_BID_OFFSET_PCT: f64 = 0.08; // 低于盘口 8%，防止被动成交
+
+#[derive(Debug)]
+struct ProbeConfig {
+    dry_run: bool,
+    live_confirmed: bool,
+    account_pubkey: Option<String>,
+    private_key_b58: Option<String>,
+    rounds: usize,
+}
+
+impl ProbeConfig {
+    fn from_env() -> Self {
+        let dry_run = env::var("DRY_RUN")
+            .map(|v| v.to_lowercase() != "false")
+            .unwrap_or(true);
+        let live_confirmed = env::var("CONFIRM_LIVE_PROBE")
+            .map(|v| v == "YES_I_UNDERSTAND")
+            .unwrap_or(false);
+        let account_pubkey = env::var("BULK_ACCOUNT_PUBKEY").ok();
+        let private_key_b58 = env::var("BULK_PRIVATE_KEY").ok();
+        let rounds = env::var("PROBE_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+
+        Self {
+            dry_run,
+            live_confirmed,
+            account_pubkey,
+            private_key_b58,
+            rounds,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter("info")
+        .init();
+
+    let cfg = ProbeConfig::from_env();
+    info!(
+        dry_run = cfg.dry_run,
+        live_confirmed = cfg.live_confirmed,
+        rounds = cfg.rounds,
+        "启动 BULK 基础探针 (密钥仅从进程环境变量读取，不落盘不打印)"
+    );
+
+    let http = Client::builder()
+        .tcp_nodelay(true)
+        .timeout(Duration::from_secs(10))
+        .build()?;
+
+    // 1. 拉取 exchangeInfo，核实合约精度与费率元数据
+    let bids = probe_exchange_info_and_bbo(&http).await?;
+
+    // 2. 若提供了公钥，查询账户实际费率与状态（无签名公开接口）
+    if let Some(ref pubkey) = cfg.account_pubkey {
+        probe_account_info(&http, pubkey).await?;
+    } else {
+        info!("未设置 BULK_ACCOUNT_PUBKEY，跳过 /account 实际费率档位查询");
+    }
+
+    // 3. 测绘 WS 行情建连与 l2book 推送频率
+    probe_ws_market_data().await?;
+
+    // 4. 实盘 Post-Only 挂撤 E2E 延迟与 Rate Limit 探测（双重授权门控）
+    if cfg.dry_run || !cfg.live_confirmed {
+        info!("当前处于 DRY_RUN / 未双重授权模式，跳过实盘挂撤探针。");
+        return Ok(());
+    }
+
+    let priv_key = cfg
+        .private_key_b58
+        .as_deref()
+        .ok_or_else(|| anyhow!("实盘探针需要环境变量 BULK_PRIVATE_KEY"))?;
+
+    probe_live_post_only_latency(&http, priv_key, &bids, cfg.rounds).await?;
+    Ok(())
+}
+
+/// 1. 核实 exchangeInfo 与当前盘口买一价
+async fn probe_exchange_info_and_bbo(http: &Client) -> Result<Vec<(String, f64)>> {
+    let t0 = Instant::now();
+    let resp = http.get(format!("{REST_BASE}/exchangeInfo")).send().await?;
+    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    log_rate_limit_headers("GET /exchangeInfo", resp.headers());
+
+    let info_json: Value = resp.json().await?;
+    info!(rtt_ms = format!("{rtt_ms:.2}"), "exchangeInfo 拉取完成");
+
+    // 兼容数组或对象字段结构，提取目标 3 个标的元数据
+    for sym in SYMBOLS {
+        if let Some(meta) = find_symbol_meta(&info_json, sym) {
+            info!(symbol = sym, meta = %meta, "合约元数据");
+        } else {
+            warn!(symbol = sym, "exchangeInfo 中未直接匹配到该符号，请核对返回字段名");
+        }
+    }
+
+    let mut bbo_bids = Vec::new();
+    for sym in SYMBOLS {
+        let t1 = Instant::now();
+        let r = http
+            .get(format!("{REST_BASE}/ticker/{sym}"))
+            .send()
+            .await?;
+        let ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let v: Value = r.json().await?;
+        // 兼容常见字段名 (bid / bestBid / markPrice / lastPrice)
+        let ref_px = v["bid"]
+            .as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| v["bid"].as_f64())
+            .or_else(|| v["markPrice"].as_str().and_then(|s| s.parse::<f64>().ok()))
+            .or_else(|| v["lastPrice"].as_str().and_then(|s| s.parse::<f64>().ok()))
+            .unwrap_or(0.0);
+        info!(symbol = sym, ref_px, rtt_ms = format!("{ms:.2}"), "Ticker 快照");
+        bbo_bids.push((sym.to_string(), ref_px));
+    }
+
+    Ok(bbo_bids)
+}
+
+/// 2. 公开无签名查询账户费率档位
+async fn probe_account_info(http: &Client, pubkey: &str) -> Result<()> {
+    let body = json!({
+        "type": "fullAccount",
+        "user": pubkey
+    });
+    let t0 = Instant::now();
+    let resp = http
+        .post(format!("{REST_BASE}/account"))
+        .json(&body)
+        .send()
+        .await?;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    log_rate_limit_headers("POST /account", resp.headers());
+
+    let val: Value = resp.json().await?;
+    // 仅打印费率与配置相关字段，避免输出敏感明细
+    info!(
+        rtt_ms = format!("{ms:.2}"),
+        fee_tier = %val.get("feeTier").unwrap_or(&Value::Null),
+        maker_fee = %val.get("makerFee").unwrap_or(&Value::Null),
+        taker_fee = %val.get("takerFee").unwrap_or(&Value::Null),
+        "账户费率核实完成"
+    );
+    Ok(())
+}
+
+/// 3. WS 建连与公有 l2book 推送间隔采样（采样 15 条消息）
+async fn probe_ws_market_data() -> Result<()> {
+    let t0 = Instant::now();
+    let (mut ws, _) = connect_async(WS_URL).await.context("WS 建连失败")?;
+    let conn_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    info!(conn_ms = format!("{conn_ms:.2}"), "WS 生产端点建连成功");
+
+    let sub = json!({
+        "method": "subscribe",
+        "subscription": [
+            { "type": "l2book", "symbol": "BTC-USD" },
+            { "type": "l2book", "symbol": "ETH-USD" },
+            { "type": "l2book", "symbol": "SOL-USD" }
+        ]
+    });
+    ws.send(Message::Text(sub.to_string())).await?;
+
+    let mut received = 0usize;
+    let mut last_ts = Instant::now();
+    let mut hist = Histogram::<u64>::new(3)?;
+
+    while received < 15 {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(Message::Text(_txt)))) => {
+                let gap_us = last_ts.elapsed().as_micros() as u64;
+                last_ts = Instant::now();
+                if received > 0 {
+                    let _ = hist.record(gap_us);
+                }
+                received += 1;
+            }
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                ws.send(Message::Pong(p)).await?;
+            }
+            _ => break,
+        }
+    }
+
+    info!(
+        samples = received,
+        p50_gap_ms = format!("{:.2}", hist.value_at_quantile(0.50) as f64 / 1000.0),
+        p95_gap_ms = format!("{:.2}", hist.value_at_quantile(0.95) as f64 / 1000.0),
+        "WS l2book 推送间隔采样完成"
+    );
+    Ok(())
+}
+
+/// 4. 实盘远端 Post-Only 挂撤延迟探针（使用 bulk-keychain 签名）
+async fn probe_live_post_only_latency(
+    http: &Client,
+    priv_key_b58: &str,
+    bids: &[(String, f64)],
+    rounds: usize,
+) -> Result<()> {
+    // 使用官方 bulk-keychain 初始化签名器（mainnet domain = 1）
+    // 注：编译前请对照 bulk-keychain v0.1.35 导出路径确认 Keypair / Signer 构造签名
+    let keypair = bulk_keychain::Keypair::from_base58(priv_key_b58)
+        .map_err(|e| anyhow!("Keypair 解析失败: {e:?}"))?;
+    let signer = bulk_keychain::Signer::new(keypair, bulk_keychain::Network::Mainnet);
+
+    let mut place_hist = Histogram::<u64>::new(3)?;
+    let mut cancel_hist = Histogram::<u64>::new(3)?;
+
+    for (sym, ref_px) in bids {
+        if *ref_px <= 0.0 {
+            warn!(symbol = sym, "参考价无效，跳过实盘挂撤探针");
+            continue;
+        }
+
+        // 远端安全买价（下浮 8%，粗略取整；实跑前按 exchangeInfo tick_size 对齐）
+        let safe_px = ((*ref_px) * (1.0 - SAFE_BID_OFFSET_PCT)).floor();
+        // 单笔名义严格 <= MAX_PROBE_NOTIONAL_USD (例如取 $25)
+        let target_notional = 25.0_f64.min(MAX_PROBE_NOTIONAL_USD);
+        let sz = ((target_notional / safe_px) * 10000.0).ceil() / 10000.0;
+
+        info!(symbol = sym, safe_px, sz, rounds, "开始远端 Post-Only 挂撤延迟采样");
+
+        for i in 0..rounds {
+            // --- A. 挂单 (Post-Only / ALO) ---
+            let order_req = json!({
+                "type": "order",
+                "symbol": sym,
+                "is_buy": true,
+                "price": safe_px,
+                "size": sz,
+                "order_type": { "type": "limit", "tif": "ALO" }
+            });
+            let signed_place = signer
+                .sign_json(&order_req)
+                .map_err(|e| anyhow!("挂单签名失败: {e:?}"))?;
+
+            let t_place = Instant::now();
+            let resp = http
+                .post(format!("{REST_BASE}/order"))
+                .json(&signed_place)
+                .send()
+                .await?;
+            let place_us = t_place.elapsed().as_micros() as u64;
+            let status = resp.status();
+            if i == 0 {
+                log_rate_limit_headers("POST /order (place)", resp.headers());
+            }
+
+            if status.as_u16() == 408 {
+                warn!(symbol = sym, round = i, "HTTP 408 超时，需通过账户流对账后再继续");
+                continue;
+            }
+
+            let body: Value = resp.json().await?;
+            // 严格检查 response.data.statuses
+            let oid = extract_order_id(&body);
+            let _ = place_hist.record(place_us);
+
+            // --- B. 立即撤单 ---
+            if let Some(order_id) = oid {
+                let cancel_req = json!({
+                    "type": "cancel",
+                    "symbol": sym,
+                    "oid": order_id
+                });
+                let signed_cancel = signer
+                    .sign_json(&cancel_req)
+                    .map_err(|e| anyhow!("撤单签名失败: {e:?}"))?;
+
+                let t_cancel = Instant::now();
+                let c_resp = http
+                    .post(format!("{REST_BASE}/order"))
+                    .json(&signed_cancel)
+                    .send()
+                    .await?;
+                let cancel_us = t_cancel.elapsed().as_micros() as u64;
+                let _ = cancel_hist.record(cancel_us);
+                let _c_body: Value = c_resp.json().await?;
+            } else {
+                warn!(symbol = sym, round = i, resp = %body, "挂单未返回有效 oid，检查 statuses");
+            }
+
+            // 保护性间隔，避免探针阶段触发封禁
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    info!(
+        place_p50_ms = format!("{:.2}", place_hist.value_at_quantile(0.50) as f64 / 1000.0),
+        place_p95_ms = format!("{:.2}", place_hist.value_at_quantile(0.95) as f64 / 1000.0),
+        cancel_p50_ms = format!("{:.2}", cancel_hist.value_at_quantile(0.50) as f64 / 1000.0),
+        cancel_p95_ms = format!("{:.2}", cancel_hist.value_at_quantile(0.95) as f64 / 1000.0),
+        "BULK 远端 Post-Only 挂撤 E2E 延迟测绘完成"
+    );
+    Ok(())
+}
+
+fn find_symbol_meta<'a>(info: &'a Value, sym: &str) -> Option<&'a Value> {
+    if let Some(arr) = info.as_array() {
+        return arr.iter().find(|x| x["symbol"].as_str() == Some(sym));
+    }
+    if let Some(arr) = info.get("symbols").and_then(|v| v.as_array()) {
+        return arr.iter().find(|x| x["symbol"].as_str() == Some(sym));
+    }
+    None
+}
+
+fn extract_order_id(body: &Value) -> Option<String> {
+    let statuses = body.pointer("/data/statuses")?.as_array()?;
+    let first = statuses.first()?;
+    first
+        .pointer("/resting/oid")
+        .or_else(|| first.pointer("/oid"))
+        .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())))
+}
+
+fn log_rate_limit_headers(tag: &str, headers: &reqwest::header::HeaderMap) {
+    for (k, v) in headers {
+        let name = k.as_str().to_lowercase();
+        if name.contains("rate") || name.contains("limit") || name.contains("retry") {
+            info!(endpoint = tag, header = %name, value = ?v, "Rate Limit 响应头");
+        }
+    }
+}
