@@ -124,16 +124,23 @@ async fn probe_exchange_info_and_bbo(http: &Client) -> Result<Vec<(String, f64)>
             .send()
             .await?;
         let ms = t1.elapsed().as_secs_f64() * 1000.0;
-        let v: Value = r.json().await?;
-        // 兼容常见字段名 (bid / bestBid / markPrice / lastPrice)
-        let ref_px = v["bid"]
-            .as_str()
-            .and_then(|s| s.parse::<f64>().ok())
-            .or_else(|| v["bid"].as_f64())
-            .or_else(|| v["markPrice"].as_str().and_then(|s| s.parse::<f64>().ok()))
-            .or_else(|| v["lastPrice"].as_str().and_then(|s| s.parse::<f64>().ok()))
-            .unwrap_or(0.0);
-        info!(symbol = sym, ref_px, rtt_ms = format!("{ms:.2}"), "Ticker 快照");
+        let status = r.status();
+        let raw = r.text().await?;
+        let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let ref_px = extract_price(&v).unwrap_or(0.0);
+        let rtt_ms = format!("{ms:.2}");
+        if ref_px == 0.0 {
+            let preview: String = raw.chars().take(300).collect();
+            warn!(
+                symbol = sym,
+                status = %status,
+                rtt_ms,
+                body = %preview,
+                "Ticker 未匹配到价格字段，打印原始响应"
+            );
+        } else {
+            info!(symbol = sym, ref_px, rtt_ms, "Ticker 快照");
+        }
         bbo_bids.push((sym.to_string(), ref_px));
     }
 
@@ -172,30 +179,54 @@ async fn probe_account_info(http: &Client, pubkey: &str) -> Result<()> {
     Ok(())
 }
 
-/// 3. WS 建连与公有 l2book 推送间隔采样（采样 15 条消息）
+/// 3. WS 建连，采样 l2 快照、增量盘口与成交（最多 50 条文本帧或 10 秒）
 async fn probe_ws_market_data() -> Result<()> {
     let t0 = Instant::now();
     let (mut ws, _) = connect_async(WS_URL).await.context("WS 建连失败")?;
     let conn_ms = t0.elapsed().as_secs_f64() * 1000.0;
     info!(conn_ms = format!("{conn_ms:.2}"), "WS 生产端点建连成功");
 
+    // 线网枚举是 l2Snapshot / l2Delta。`l2book` 与 `l2-deltas` 会被拒，连接随后无帧。
     let sub = json!({
         "method": "subscribe",
         "subscription": [
-            { "type": "l2book", "symbol": "BTC-USD" },
-            { "type": "l2book", "symbol": "ETH-USD" },
-            { "type": "l2book", "symbol": "SOL-USD" }
+            { "type": "l2Snapshot", "symbol": "BTC-USD" },
+            { "type": "l2Delta", "symbol": "BTC-USD" },
+            { "type": "l2Delta", "symbol": "ETH-USD" },
+            { "type": "l2Delta", "symbol": "SOL-USD" },
+            { "type": "trades", "symbol": "BTC-USD" }
         ]
     });
     ws.send(Message::Text(sub.to_string())).await?;
 
     let mut received = 0usize;
+    let mut l2book = 0usize;
+    let mut l2_deltas = 0usize;
+    let mut trades = 0usize;
+    let mut other = 0usize;
     let mut last_ts = Instant::now();
     let mut hist = Histogram::<u64>::new(3)?;
+    let window = Duration::from_secs(10);
+    let started = Instant::now();
 
-    while received < 15 {
-        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
-            Ok(Some(Ok(Message::Text(_txt)))) => {
+    while received < 50 {
+        let left = window.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let wait = left.min(Duration::from_secs(3));
+        match tokio::time::timeout(wait, ws.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if received < 3 {
+                    let preview: String = txt.chars().take(250).collect();
+                    info!(sample = received, frame = %preview, "WS 原始帧样本");
+                }
+                match ws_frame_bucket(&txt) {
+                    "l2book" => l2book += 1,
+                    "l2-deltas" => l2_deltas += 1,
+                    "trades" => trades += 1,
+                    _ => other += 1,
+                }
                 let gap_us = last_ts.elapsed().as_micros() as u64;
                 last_ts = Instant::now();
                 if received > 0 {
@@ -206,15 +237,35 @@ async fn probe_ws_market_data() -> Result<()> {
             Ok(Some(Ok(Message::Ping(p)))) => {
                 ws.send(Message::Pong(p)).await?;
             }
-            _ => break,
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                warn!(frame = ?frame, "WS 连接关闭");
+                break;
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(err))) => {
+                warn!(error = %err, "WS 读取失败");
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                if wait < Duration::from_secs(3) {
+                    break;
+                }
+                warn!("3s 内无新 WS 消息，结束采样");
+                break;
+            }
         }
     }
 
     info!(
         samples = received,
+        l2book,
+        l2_deltas,
+        trades,
+        other,
         p50_gap_ms = format!("{:.2}", hist.value_at_quantile(0.50) as f64 / 1000.0),
         p95_gap_ms = format!("{:.2}", hist.value_at_quantile(0.95) as f64 / 1000.0),
-        "WS l2book 推送间隔采样完成"
+        "WS 行情采样完成"
     );
     Ok(())
 }
@@ -332,6 +383,57 @@ async fn probe_live_post_only_latency(
     Ok(())
 }
 
+fn extract_price(v: &serde_json::Value) -> Option<f64> {
+    let candidates = [
+        "/bid",
+        "/bestBid",
+        "/bidPx",
+        "/markPrice",
+        "/markPx",
+        "/lastPrice",
+        "/lastPx",
+        "/midPx",
+        "/data/bid",
+        "/data/markPrice",
+        "/data/markPx",
+        "/data/lastPrice",
+        "/data/lastPx",
+    ];
+    for ptr in candidates {
+        if let Some(val) = v.pointer(ptr) {
+            if let Some(n) = val.as_f64().or_else(|| val.as_str().and_then(|s| s.parse().ok())) {
+                if n > 0.0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ws_frame_bucket(frame: &str) -> &'static str {
+    let Ok(v) = serde_json::from_str::<Value>(frame) else {
+        return "other";
+    };
+    let raw = v
+        .get("type")
+        .or_else(|| v.get("channel"))
+        .or_else(|| v.get("topic"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let head = raw
+        .split(['.', ' '])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match head.as_str() {
+        "l2book" | "l2snapshot" => "l2book",
+        "l2-deltas" | "l2deltas" | "l2delta" | "l2-delta" => "l2-deltas",
+        "trades" => "trades",
+        _ => "other",
+    }
+}
+
 fn find_symbol_meta<'a>(info: &'a Value, sym: &str) -> Option<&'a Value> {
     if let Some(arr) = info.as_array() {
         return arr.iter().find(|x| x["symbol"].as_str() == Some(sym));
@@ -414,6 +516,40 @@ mod tests {
             }
         });
         assert!(extract_order_id(&rejected).is_none());
+    }
+
+    #[test]
+    fn extract_price_reads_numeric_mark_before_last() {
+        let ticker = json!({
+            "symbol": "BTC-USD",
+            "lastPrice": 48255.81,
+            "markPrice": 48201.135
+        });
+        assert_eq!(extract_price(&ticker), Some(48201.135));
+
+        let nested = json!({"data": {"lastPrice": "1495.634"}});
+        assert_eq!(extract_price(&nested), Some(1495.634));
+
+        let missing = json!({"symbol": "SOL-USD", "bid": 0.0});
+        assert_eq!(extract_price(&missing), None);
+    }
+
+    #[test]
+    fn ws_frame_bucket_counts_book_deltas_trades_and_other() {
+        assert_eq!(
+            ws_frame_bucket(r#"{"type":"l2Snapshot","topic":"l2snapshot.BTC-USD"}"#),
+            "l2book"
+        );
+        assert_eq!(
+            ws_frame_bucket(r#"{"type":"l2Delta","topic":"l2delta.ETH-USD"}"#),
+            "l2-deltas"
+        );
+        assert_eq!(ws_frame_bucket(r#"{"type":"trades"}"#), "trades");
+        assert_eq!(
+            ws_frame_bucket(r#"{"type":"subscriptionResponse"}"#),
+            "other"
+        );
+        assert_eq!(ws_frame_bucket("not-json"), "other");
     }
 
     #[test]
