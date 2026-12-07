@@ -31,6 +31,7 @@ enum MarketEvent {
     BulkBookUpdate {
         symbol: &'static str,
     },
+    BulkUnmatched,
 }
 
 /// 基于 1s 库存采样序列的 AR(1) 因果库存半衰期估算器：
@@ -84,7 +85,6 @@ async fn main() -> Result<()> {
         .with_env_filter("info")
         .init();
 
-    // 工程红线：Shadow Mode 强制默认 DRY_RUN=true，不读取私钥、不发任何实盘请求
     let dry_run = env::var("DRY_RUN")
         .map(|v| v.to_lowercase() != "false")
         .unwrap_or(true);
@@ -95,7 +95,7 @@ async fn main() -> Result<()> {
     let report_interval_secs: u64 = env::var("REPORT_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(60);
+        .unwrap_or(300);
 
     info!(
         report_interval_secs,
@@ -104,23 +104,22 @@ async fn main() -> Result<()> {
 
     let (tx, mut rx) = mpsc::channel::<MarketEvent>(8192);
 
-    // 1. 启动 Binance 永续 bookTicker 协程（外部公允价源）
     let tx_bn = tx.clone();
     tokio::spawn(async move {
         run_binance_feed(tx_bn).await;
     });
 
-    // 2. 启动 BULK 行情协程（l2book + l2-deltas + trades）
     let tx_bulk = tx.clone();
     tokio::spawn(async move {
         run_bulk_feed(tx_bulk).await;
     });
 
-    // 3. 初始化各标的微网格模拟引擎与库存半衰期追踪器
     let mut engines: HashMap<&'static str, BulkShadowEngine> = HashMap::new();
     let mut half_lives: HashMap<&'static str, InventoryHalfLife> = HashMap::new();
+    let mut binance_ticks: HashMap<&'static str, u64> = HashMap::new();
     let mut book_updates: HashMap<&'static str, u64> = HashMap::new();
     let mut trade_counts: HashMap<&'static str, u64> = HashMap::new();
+    let mut unmatched_bulk: u64 = 0;
 
     for sym in SYMBOLS {
         engines.insert(
@@ -135,20 +134,25 @@ async fn main() -> Result<()> {
                 vol_gate_bps: 5.0,
             }),
         );
-        // 保留最近 1800 秒（30 分钟）的 1s 库存采样
         half_lives.insert(sym, InventoryHalfLife::new(1800));
+        binance_ticks.insert(sym, 0);
         book_updates.insert(sym, 0);
         trade_counts.insert(sym, 0);
     }
 
     let mut inv_tick = tokio::time::interval(Duration::from_secs(1));
-    let mut report_tick = tokio::time::interval(Duration::from_secs(report_interval_secs));
+    let report_dur = Duration::from_secs(report_interval_secs);
+    let mut report_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + report_dur,
+        report_dur,
+    );
 
     loop {
         tokio::select! {
             Some(ev) = rx.recv() => {
                 match ev {
                     MarketEvent::BinanceFair { symbol, ts_ms, fair_px } => {
+                        *binance_ticks.entry(symbol).or_insert(0) += 1;
                         if let Some(eng) = engines.get_mut(symbol) {
                             eng.on_fair_price(ts_ms, fair_px);
                         }
@@ -161,6 +165,9 @@ async fn main() -> Result<()> {
                     }
                     MarketEvent::BulkBookUpdate { symbol } => {
                         *book_updates.entry(symbol).or_insert(0) += 1;
+                    }
+                    MarketEvent::BulkUnmatched => {
+                        unmatched_bulk += 1;
                     }
                 }
             }
@@ -188,8 +195,10 @@ async fn main() -> Result<()> {
                             mk_1s_bps = format!("{:+.2}", st.avg_1s_bps()),
                             mk_10s_bps = format!("{:+.2}", st.avg_10s_bps()),
                             mk_60s_bps = format!("{:+.2}", st.avg_60s_bps()),
+                            bn_ticks = binance_ticks[sym],
                             bulk_trades = trade_counts[sym],
                             bulk_book_msgs = book_updates[sym],
+                            bulk_unmatched = unmatched_bulk,
                             "Shadow Mode 定期统计"
                         );
                     }
@@ -205,9 +214,9 @@ async fn run_binance_feed(tx: mpsc::Sender<MarketEvent>) {
         match connect_async(BINANCE_FUTURES_WS).await {
             Ok((mut ws, _)) => {
                 info!("Binance 永续 WS 已连接");
-                while let Some(msg) = ws.next().await {
-                    match msg {
-                        Ok(Message::Text(txt)) => {
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(30), ws.next()).await {
+                        Ok(Some(Ok(Message::Text(txt)))) => {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                                 let data = v.get("data").unwrap_or(&v);
                                 let raw_sym = data.get("s").and_then(|s| s.as_str()).unwrap_or("");
@@ -222,22 +231,24 @@ async fn run_binance_feed(tx: mpsc::Sender<MarketEvent>) {
                                     let ask = parse_f64(data.get("a"));
                                     if let (Some(b), Some(a)) = (bid, ask) {
                                         if b > 0.0 && a > 0.0 {
-                                            let fair_px = 0.5 * (b + a);
-                                            let ts_ms = now_ms();
                                             let _ = tx.try_send(MarketEvent::BinanceFair {
                                                 symbol,
-                                                ts_ms,
-                                                fair_px,
+                                                ts_ms: now_ms(),
+                                                fair_px: 0.5 * (b + a),
                                             });
                                         }
                                     }
                                 }
                             }
                         }
-                        Ok(Message::Ping(p)) => {
+                        Ok(Some(Ok(Message::Ping(p)))) => {
                             let _ = ws.send(Message::Pong(p)).await;
                         }
-                        Ok(Message::Close(_)) | Err(_) => break,
+                        Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => break,
+                        Err(_) => {
+                            warn!("Binance WS 30s 无新消息，主动重连");
+                            break;
+                        }
                         _ => {}
                     }
                 }
@@ -253,18 +264,18 @@ async fn run_bulk_feed(tx: mpsc::Sender<MarketEvent>) {
         info!("连接 BULK 生产 WS...");
         match connect_async(BULK_WS_URL).await {
             Ok((mut ws, _)) => {
-                info!("BULK WS 已连接，订阅 l2book / l2-deltas / trades");
+                info!("BULK WS 已连接，订阅 l2Snapshot / l2Delta / trades");
                 let sub = json!({
                     "method": "subscribe",
                     "subscription": [
-                        { "type": "l2book", "symbol": "BTC-USD" },
-                        { "type": "l2-deltas", "symbol": "BTC-USD" },
+                        { "type": "l2Snapshot", "symbol": "BTC-USD" },
+                        { "type": "l2Delta", "symbol": "BTC-USD" },
                         { "type": "trades", "symbol": "BTC-USD" },
-                        { "type": "l2book", "symbol": "ETH-USD" },
-                        { "type": "l2-deltas", "symbol": "ETH-USD" },
+                        { "type": "l2Snapshot", "symbol": "ETH-USD" },
+                        { "type": "l2Delta", "symbol": "ETH-USD" },
                         { "type": "trades", "symbol": "ETH-USD" },
-                        { "type": "l2book", "symbol": "SOL-USD" },
-                        { "type": "l2-deltas", "symbol": "SOL-USD" },
+                        { "type": "l2Snapshot", "symbol": "SOL-USD" },
+                        { "type": "l2Delta", "symbol": "SOL-USD" },
                         { "type": "trades", "symbol": "SOL-USD" }
                     ]
                 });
@@ -274,17 +285,27 @@ async fn run_bulk_feed(tx: mpsc::Sender<MarketEvent>) {
                     continue;
                 }
 
-                while let Some(msg) = ws.next().await {
-                    match msg {
-                        Ok(Message::Text(txt)) => {
+                let mut sample_logged = 0usize;
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(30), ws.next()).await {
+                        Ok(Some(Ok(Message::Text(txt)))) => {
+                            if sample_logged < 5 {
+                                let preview: String = txt.chars().take(300).collect();
+                                info!(idx = sample_logged, raw = %preview, "BULK WS 原始帧样本");
+                                sample_logged += 1;
+                            }
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                                 dispatch_bulk_frame(&v, &tx);
                             }
                         }
-                        Ok(Message::Ping(p)) => {
+                        Ok(Some(Ok(Message::Ping(p)))) => {
                             let _ = ws.send(Message::Pong(p)).await;
                         }
-                        Ok(Message::Close(_)) | Err(_) => break,
+                        Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => break,
+                        Err(_) => {
+                            warn!("BULK WS 30s 无新消息，主动重连");
+                            break;
+                        }
                         _ => {}
                     }
                 }
@@ -296,36 +317,33 @@ async fn run_bulk_feed(tx: mpsc::Sender<MarketEvent>) {
 }
 
 fn dispatch_bulk_frame(v: &serde_json::Value, tx: &mpsc::Sender<MarketEvent>) {
-    let ch = v
-        .get("type")
-        .or_else(|| v.get("channel"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
+    let msg_type = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
 
-    let sym_raw = v
-        .get("symbol")
-        .or_else(|| v.pointer("/data/symbol"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
-
-    let symbol = match sym_raw {
-        "BTC-USD" => "BTC-USD",
-        "ETH-USD" => "ETH-USD",
-        "SOL-USD" => "SOL-USD",
-        _ => return,
-    };
-
-    if ch.contains("l2") || ch.contains("book") {
-        let _ = tx.try_send(MarketEvent::BulkBookUpdate { symbol });
+    // 1. 控制帧显式日志
+    if msg_type == "subscriptionResponse" {
+        info!(topics = %v.get("topics").unwrap_or(&serde_json::Value::Null), "BULK 订阅已确认");
+        return;
+    }
+    if msg_type.eq_ignore_ascii_case("error") || v.get("error").is_some() {
+        warn!(frame = %v, "BULK 服务端返回错误帧");
         return;
     }
 
-    if ch.contains("trade") {
+    let topic = v.get("topic").and_then(|s| s.as_str()).unwrap_or("");
+    let type_lower = msg_type.to_ascii_lowercase();
+
+    // 2. 成交帧：data.trades[{ s, px, sz, time, side }]
+    if type_lower == "trades" || topic.starts_with("trades.") {
         let ts_ms = now_ms();
-        // 兼容单条成交对象或成交数组
-        if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+        let topic_sym = match_symbol(topic);
+        if let Some(arr) = v.pointer("/data/trades").and_then(|d| d.as_array()) {
             for item in arr {
-                if let Some(px) = extract_trade_px(item) {
+                let sym = item
+                    .get("s")
+                    .and_then(|s| s.as_str())
+                    .and_then(match_symbol)
+                    .or(topic_sym);
+                if let (Some(symbol), Some(px)) = (sym, extract_trade_px(item)) {
                     let _ = tx.try_send(MarketEvent::BulkTrade {
                         symbol,
                         ts_ms,
@@ -333,20 +351,37 @@ fn dispatch_bulk_frame(v: &serde_json::Value, tx: &mpsc::Sender<MarketEvent>) {
                     });
                 }
             }
-        } else if let Some(px) = extract_trade_px(v.get("data").unwrap_or(v)) {
-            let _ = tx.try_send(MarketEvent::BulkTrade {
-                symbol,
-                ts_ms,
-                price: px,
-            });
+            return;
         }
     }
+
+    // 3. 盘口帧：l2Snapshot / l2Delta
+    if type_lower.contains("l2") || topic.starts_with("l2") {
+        let sym = match_symbol(topic).or_else(|| {
+            v.pointer("/data/symbol")
+                .or_else(|| v.pointer("/data/book/symbol"))
+                .and_then(|s| s.as_str())
+                .and_then(match_symbol)
+        });
+        if let Some(symbol) = sym {
+            let _ = tx.try_send(MarketEvent::BulkBookUpdate { symbol });
+            return;
+        }
+    }
+
+    let _ = tx.try_send(MarketEvent::BulkUnmatched);
+}
+
+fn match_symbol(text: &str) -> Option<&'static str> {
+    let upper = text.to_ascii_uppercase();
+    SYMBOLS.iter().copied().find(|&s| upper.contains(s))
 }
 
 fn extract_trade_px(v: &serde_json::Value) -> Option<f64> {
     parse_f64(v.get("px"))
         .or_else(|| parse_f64(v.get("price")))
         .or_else(|| parse_f64(v.get("p")))
+        .or_else(|| v.get(0).and_then(|x| parse_f64(Some(x))))
 }
 
 fn parse_f64(v: Option<&serde_json::Value>) -> Option<f64> {
