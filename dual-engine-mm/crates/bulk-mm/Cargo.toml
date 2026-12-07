@@ -1,0 +1,9 @@
+[package]
+name = "bulk-mm"
+version = "0.1.0"
+edition = "2021"
+description = "BULK micro-grid shadow mode. Dry-run only; does not place orders."
+publish = false
+
+[dependencies]
+core-signals = { workspace = true }
