@@ -514,7 +514,15 @@ dependencies = [
 name = "entropy-sniper"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "core-signals",
+ "futures-util",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
