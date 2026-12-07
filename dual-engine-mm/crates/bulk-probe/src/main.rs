@@ -156,12 +156,17 @@ async fn probe_account_info(http: &Client, pubkey: &str) -> Result<()> {
     log_rate_limit_headers("POST /account", resp.headers());
 
     let val: Value = resp.json().await?;
-    // 仅打印费率与配置相关字段，避免输出敏感明细
+    // 仅打印费率与配置相关字段，避免输出敏感明细。
+    // tracing 的 info! 会在展开处引入 trait `tracing::field::Value`，
+    // 裸名 `Value::Null` 因此不能解析为 serde_json::Value。
+    let fee_tier = val.get("feeTier").unwrap_or(&serde_json::Value::Null);
+    let maker_fee = val.get("makerFee").unwrap_or(&serde_json::Value::Null);
+    let taker_fee = val.get("takerFee").unwrap_or(&serde_json::Value::Null);
     info!(
         rtt_ms = format!("{ms:.2}"),
-        fee_tier = %val.get("feeTier").unwrap_or(&Value::Null),
-        maker_fee = %val.get("makerFee").unwrap_or(&Value::Null),
-        taker_fee = %val.get("takerFee").unwrap_or(&Value::Null),
+        fee_tier = %fee_tier,
+        maker_fee = %maker_fee,
+        taker_fee = %taker_fee,
         "账户费率核实完成"
     );
     Ok(())
@@ -221,11 +226,11 @@ async fn probe_live_post_only_latency(
     bids: &[(String, f64)],
     rounds: usize,
 ) -> Result<()> {
-    // 使用官方 bulk-keychain 初始化签名器（mainnet domain = 1）
-    // 注：编译前请对照 bulk-keychain v0.1.35 导出路径确认 Keypair / Signer 构造签名
+    // bulk-keychain 0.1.35: Signer::new 的第二个参数是 SignatureDomain（Mainnet = 1），
+    // 没有 Network。挂单/撤单走 Signer::sign，返回可直接 POST /order 的信封。
     let keypair = bulk_keychain::Keypair::from_base58(priv_key_b58)
         .map_err(|e| anyhow!("Keypair 解析失败: {e:?}"))?;
-    let signer = bulk_keychain::Signer::new(keypair, bulk_keychain::Network::Mainnet);
+    let mut signer = bulk_keychain::Signer::new(keypair, bulk_keychain::SignatureDomain::Mainnet);
 
     let mut place_hist = Histogram::<u64>::new(3)?;
     let mut cancel_hist = Histogram::<u64>::new(3)?;
@@ -246,16 +251,15 @@ async fn probe_live_post_only_latency(
 
         for i in 0..rounds {
             // --- A. 挂单 (Post-Only / ALO) ---
-            let order_req = json!({
-                "type": "order",
-                "symbol": sym,
-                "is_buy": true,
-                "price": safe_px,
-                "size": sz,
-                "order_type": { "type": "limit", "tif": "ALO" }
-            });
+            let order = bulk_keychain::Order::limit(
+                sym.as_str(),
+                true,
+                safe_px,
+                sz,
+                bulk_keychain::TimeInForce::Alo,
+            );
             let signed_place = signer
-                .sign_json(&order_req)
+                .sign(order.into(), None)
                 .map_err(|e| anyhow!("挂单签名失败: {e:?}"))?;
 
             let t_place = Instant::now();
@@ -281,14 +285,23 @@ async fn probe_live_post_only_latency(
             let _ = place_hist.record(place_us);
 
             // --- B. 立即撤单 ---
-            if let Some(order_id) = oid {
-                let cancel_req = json!({
-                    "type": "cancel",
-                    "symbol": sym,
-                    "oid": order_id
+            // Cancel::new 需要 32 字节 Hash。响应里的 oid 正常就是该 base58；
+            // 若 oid 存在但不是 Hash，则用签名器预计算的同一订单号撤单。
+            let cancel_id = oid
+                .as_deref()
+                .and_then(|id| bulk_keychain::Hash::from_base58(id).ok())
+                .or_else(|| {
+                    oid.as_ref().and_then(|_| {
+                        signed_place
+                            .order_id
+                            .as_deref()
+                            .and_then(|id| bulk_keychain::Hash::from_base58(id).ok())
+                    })
                 });
+            if let Some(order_id) = cancel_id {
+                let cancel = bulk_keychain::Cancel::new(sym.as_str(), order_id);
                 let signed_cancel = signer
-                    .sign_json(&cancel_req)
+                    .sign(cancel.into(), None)
                     .map_err(|e| anyhow!("撤单签名失败: {e:?}"))?;
 
                 let t_cancel = Instant::now();
@@ -330,12 +343,20 @@ fn find_symbol_meta<'a>(info: &'a Value, sym: &str) -> Option<&'a Value> {
 }
 
 fn extract_order_id(body: &Value) -> Option<String> {
-    let statuses = body.pointer("/data/statuses")?.as_array()?;
+    let statuses = body
+        .pointer("/response/data/statuses")
+        .or_else(|| body.pointer("/data/statuses"))?
+        .as_array()?;
     let first = statuses.first()?;
     first
         .pointer("/resting/oid")
+        .or_else(|| first.pointer("/working/oid"))
         .or_else(|| first.pointer("/oid"))
-        .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())))
+        .and_then(|v| {
+            v.as_str()
+                .map(String::from)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
 }
 
 fn log_rate_limit_headers(tag: &str, headers: &reqwest::header::HeaderMap) {
@@ -344,5 +365,78 @@ fn log_rate_limit_headers(tag: &str, headers: &reqwest::header::HeaderMap) {
         if name.contains("rate") || name.contains("limit") || name.contains("retry") {
             info!(endpoint = tag, header = %name, value = ?v, "Rate Limit 响应头");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bulk_keychain::{Keypair, Order, SignatureDomain, Signer, TimeInForce};
+
+    #[test]
+    fn extract_order_id_reads_documented_and_legacy_statuses() {
+        let documented = json!({
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": {
+                    "statuses": [{
+                        "resting": { "oid": "Fpa3oVuL3UzjNANAMZZdmrn6D1Zhk83GmBuJpuAWG51F" }
+                    }]
+                }
+            }
+        });
+        assert_eq!(
+            extract_order_id(&documented).as_deref(),
+            Some("Fpa3oVuL3UzjNANAMZZdmrn6D1Zhk83GmBuJpuAWG51F")
+        );
+
+        let legacy = json!({
+            "data": { "statuses": [{ "resting": { "oid": 42 } }] }
+        });
+        assert_eq!(extract_order_id(&legacy).as_deref(), Some("42"));
+
+        let working = json!({
+            "response": {
+                "data": {
+                    "statuses": [{ "working": { "oid": "still-open" } }]
+                }
+            }
+        });
+        assert_eq!(extract_order_id(&working).as_deref(), Some("still-open"));
+
+        let rejected = json!({
+            "status": "error",
+            "response": {
+                "data": {
+                    "statuses": [{ "error": { "message": "bad signature" } }]
+                }
+            }
+        });
+        assert!(extract_order_id(&rejected).is_none());
+    }
+
+    #[test]
+    fn sign_post_only_then_cancel_uses_keychain_envelope() {
+        let mut signer = Signer::new(Keypair::generate(), SignatureDomain::Mainnet);
+        assert_eq!(signer.signature_domain(), SignatureDomain::Mainnet);
+
+        let order = Order::limit("BTC-USD", true, 100.0, 0.01, TimeInForce::Alo);
+        let signed = signer.sign(order.into(), None).expect("sign place");
+        let value = serde_json::to_value(&signed).expect("place json");
+        assert_eq!(value["actions"][0]["l"]["c"], "BTC-USD");
+        assert_eq!(value["actions"][0]["l"]["b"], true);
+        assert_eq!(value["actions"][0]["l"]["tif"], "ALO");
+        assert!(value.get("order_id").is_none());
+
+        let oid = signed.order_id.expect("predicted order id");
+        let hash = bulk_keychain::Hash::from_base58(&oid).expect("oid is a 32-byte hash");
+        let signed_cancel = signer
+            .sign(bulk_keychain::Cancel::new("BTC-USD", hash).into(), None)
+            .expect("sign cancel");
+        let cancel_json = serde_json::to_value(&signed_cancel).expect("cancel json");
+        assert_eq!(cancel_json["actions"][0]["cx"]["c"], "BTC-USD");
+        assert_eq!(cancel_json["actions"][0]["cx"]["oid"], oid);
+        assert_ne!(signed.nonce, signed_cancel.nonce);
     }
 }
