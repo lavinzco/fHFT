@@ -163,20 +163,31 @@ async fn probe_account_info(http: &Client, pubkey: &str) -> Result<()> {
     log_rate_limit_headers("POST /account", resp.headers());
 
     let val: Value = resp.json().await?;
-    // 仅打印费率与配置相关字段，避免输出敏感明细。
-    // tracing 的 info! 会在展开处引入 trait `tracing::field::Value`，
-    // 裸名 `Value::Null` 因此不能解析为 serde_json::Value。
-    let fee_tier = val.get("feeTier").unwrap_or(&serde_json::Value::Null);
-    let maker_fee = val.get("makerFee").unwrap_or(&serde_json::Value::Null);
-    let taker_fee = val.get("takerFee").unwrap_or(&serde_json::Value::Null);
+    // 只记录 feeTiers。不打印账户公钥、请求体或任何密钥。
+    let fee_tiers = fee_tiers_from_account(&val);
     info!(
         rtt_ms = format!("{ms:.2}"),
-        fee_tier = %fee_tier,
-        maker_fee = %maker_fee,
-        taker_fee = %taker_fee,
+        fee_tiers = %fee_tiers,
         "账户费率核实完成"
     );
     Ok(())
+}
+
+/// 读取账户费率档。线上 `/account` 对外是数组 `[{fullAccount:{feeTiers}}]`，
+/// 所以先试 `/0/fullAccount/feeTiers`，再试 `/fullAccount/feeTiers` 和 `/feeTiers`。
+/// 不读取顶层 `feeTier` / `makerFee` / `takerFee`。
+fn fee_tiers_from_account(val: &Value) -> Value {
+    const POINTERS: [&str; 3] = [
+        "/0/fullAccount/feeTiers",
+        "/fullAccount/feeTiers",
+        "/feeTiers",
+    ];
+    for ptr in POINTERS {
+        if let Some(found) = val.pointer(ptr) {
+            return found.clone();
+        }
+    }
+    Value::Null
 }
 
 /// 3. WS 建连，采样 l2 快照、增量盘口与成交（最多 50 条文本帧或 10 秒）
@@ -574,5 +585,49 @@ mod tests {
         assert_eq!(cancel_json["actions"][0]["cx"]["c"], "BTC-USD");
         assert_eq!(cancel_json["actions"][0]["cx"]["oid"], oid);
         assert_ne!(signed.nonce, signed_cancel.nonce);
+    }
+
+    #[test]
+    fn fee_tiers_reads_full_account_pointers_not_legacy_fields() {
+        let array = json!([{
+            "fullAccount": {
+                "feeTiers": [{ "tier": 0, "maker": "0.0001", "taker": "0.00035" }],
+                "feeTier": "legacy",
+                "makerFee": 9,
+                "takerFee": 9
+            },
+            "feeTiers": [{ "tier": "wrong-level" }],
+            "user": "must-not-be-selected"
+        }]);
+        assert_eq!(
+            fee_tiers_from_account(&array),
+            json!([{ "tier": 0, "maker": "0.0001", "taker": "0.00035" }])
+        );
+
+        let object = json!({
+            "fullAccount": { "feeTiers": { "maker": 1 } },
+            "feeTiers": { "maker": 2 },
+            "feeTier": "legacy",
+            "makerFee": 3,
+            "takerFee": 4,
+            "user": "pubkey-must-not-be-logged-here"
+        });
+        assert_eq!(fee_tiers_from_account(&object), json!({ "maker": 1 }));
+
+        let bare = json!({
+            "feeTiers": { "maker": 2 },
+            "feeTier": "legacy",
+            "makerFee": 3,
+            "takerFee": 4
+        });
+        assert_eq!(fee_tiers_from_account(&bare), json!({ "maker": 2 }));
+
+        let legacy_only = json!({
+            "feeTier": "gold",
+            "makerFee": 1,
+            "takerFee": 2,
+            "user": "secret-pubkey"
+        });
+        assert!(fee_tiers_from_account(&legacy_only).is_null());
     }
 }

@@ -1,0 +1,6 @@
+[package]
+name = "core-signals"
+version = "0.1.0"
+edition = "2021"
+description = "Causal volatility window and notional-weighted markout"
+publish = false

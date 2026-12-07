@@ -1,3 +1,11 @@
 [workspace]
-members = ["crates/bulk-probe"]
+members = [
+    "crates/bulk-probe",
+    "crates/core-signals",
+    "crates/bulk-mm",
+    "crates/entropy-sniper",
+]
 resolver = "2"
+
+[workspace.dependencies]
+core-signals = { path = "crates/core-signals" }
