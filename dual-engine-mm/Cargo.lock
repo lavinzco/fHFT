@@ -155,7 +155,15 @@ dependencies = [
 name = "bulk-mm"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "core-signals",
+ "futures-util",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
