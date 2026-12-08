@@ -1,0 +1,18 @@
+[package]
+name = "bulk-mm"
+version = "0.1.0"
+edition = "2021"
+description = "BULK micro-grid shadow mode. Dry-run only; does not place orders."
+publish = false
+
+[dependencies]
+anyhow = "1"
+core-signals = { workspace = true }
+futures-util = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# rustls 0.23 needs an explicit CryptoProvider for WSS; ring selected via crate feature
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
