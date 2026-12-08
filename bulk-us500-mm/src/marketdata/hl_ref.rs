@@ -16,6 +16,7 @@ pub fn spawn_hl_ref_task(ws_url: String, coin: String) -> watch::Receiver<Option
     let (tx, rx) = watch::channel(None);
 
     tokio::spawn(async move {
+        let mut disconnected_at: Option<Instant> = None;
         loop {
             match connect_async(&ws_url).await {
                 Ok((ws, _)) => {
@@ -24,18 +25,37 @@ pub fn spawn_hl_ref_task(ws_url: String, coin: String) -> watch::Receiver<Option
                         "method": "subscribe",
                         "subscription": { "type": "bbo", "coin": coin }
                     });
-                    if write.send(Message::Text(sub.to_string())).await.is_err() {
+                    if let Err(e) = write.send(Message::Text(sub.to_string())).await {
+                        disconnected_at.get_or_insert_with(Instant::now);
+                        tracing::warn!(
+                            error = %e,
+                            coin = %coin,
+                            "HL slow ref WS subscribe send failed; reconnecting"
+                        );
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
-                    tracing::info!(coin = %coin, "connected read-only Hyperliquid slow reference feed");
+                    if let Some(t_disc) = disconnected_at.take() {
+                        tracing::warn!(
+                            coin = %coin,
+                            reconnect_ms = t_disc.elapsed().as_secs_f64() * 1000.0,
+                            "HL slow ref WS reconnected after disconnect"
+                        );
+                    } else {
+                        tracing::info!(coin = %coin, "connected read-only Hyperliquid slow reference feed");
+                    }
 
                     let mut ping = tokio::time::interval(Duration::from_secs(20));
                     loop {
                         tokio::select! {
                             _ = ping.tick() => {
                                 let hb = json!({"method": "ping"});
-                                if write.send(Message::Text(hb.to_string())).await.is_err() {
+                                if let Err(e) = write.send(Message::Text(hb.to_string())).await {
+                                    tracing::warn!(
+                                        error = %e,
+                                        coin = %coin,
+                                        "HL slow ref WS ping send failed; reconnecting"
+                                    );
                                     break;
                                 }
                             }
@@ -50,17 +70,48 @@ pub fn spawn_hl_ref_task(ws_url: String, coin: String) -> watch::Receiver<Option
                                         }
                                     }
                                     Some(Ok(Message::Ping(p))) => {
-                                        let _ = write.send(Message::Pong(p)).await;
+                                        if let Err(e) = write.send(Message::Pong(p)).await {
+                                            tracing::warn!(
+                                                error = %e,
+                                                coin = %coin,
+                                                "HL slow ref WS pong send failed; reconnecting"
+                                            );
+                                            break;
+                                        }
                                     }
-                                    Some(Err(_)) | None | Some(Ok(Message::Close(_))) => break,
+                                    Some(Err(e)) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            coin = %coin,
+                                            "HL slow ref WS read error; reconnecting"
+                                        );
+                                        break;
+                                    }
+                                    Some(Ok(Message::Close(frame))) => {
+                                        tracing::warn!(
+                                            ?frame,
+                                            coin = %coin,
+                                            "HL slow ref WS closed; reconnecting"
+                                        );
+                                        break;
+                                    }
+                                    None => {
+                                        tracing::warn!(
+                                            coin = %coin,
+                                            "HL slow ref WS EOF; reconnecting"
+                                        );
+                                        break;
+                                    }
                                     _ => {}
                                 }
                             }
                         }
                     }
+                    disconnected_at = Some(Instant::now());
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "HL slow ref WS connect failed, retrying");
+                    disconnected_at.get_or_insert_with(Instant::now);
+                    tracing::warn!(error = %e, coin = %coin, "HL slow ref WS connect failed, retrying");
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;

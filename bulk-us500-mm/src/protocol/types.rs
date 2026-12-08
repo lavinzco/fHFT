@@ -78,6 +78,17 @@ pub struct BookPayload {
     pub levels: [Vec<RawBookLevel>; 2],
 }
 
+/// 识别 BULK `l2Delta` 首帧或重同步快照帧（`updateType == "snapshot"`，兼容顶层 / `data` / `data.book`）
+pub fn is_l2_delta_snapshot_frame(root: &Value, data: Option<&Value>, book: &Value) -> bool {
+    let ut = book
+        .get("updateType")
+        .or_else(|| data.and_then(|d| d.get("updateType")))
+        .or_else(|| root.get("updateType"))
+        .and_then(Value::as_str);
+    ut.map(|s| s.eq_ignore_ascii_case("snapshot"))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PublicTrade {
     pub px: f64,

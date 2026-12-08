@@ -348,4 +348,60 @@ mod tests {
         assert!((ext.ask_px - 7266.859).abs() < 1e-6);
         assert!((ext.ask_sz - (0.25583969 - 0.00825700)).abs() < 1e-6);
     }
+
+    #[test]
+    fn retains_levels_with_n_zero_and_positive_sz_and_deletes_only_non_positive_sz() {
+        // 12-08 排雷实证：BULK 原始帧存在 `{px, sz > 0, n: 0}` 的真实有效挂单，严禁按 `n == 0` 删档！
+        let mut ob = LocalOrderBook::new();
+        let t0 = Instant::now();
+        assert!(ob.apply_snapshot(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
+                timestamp: 100,
+                levels: [
+                    vec![RawBookLevel::Obj {
+                        px: 7350.0,
+                        sz: 1.25,
+                        n: Some(0),
+                    }],
+                    vec![RawBookLevel::Obj {
+                        px: 7350.5,
+                        sz: 2.0,
+                        n: Some(0),
+                    }],
+                ],
+            },
+            t0,
+        ));
+        let tob = ob.top_of_book().expect("n=0 but sz>0 must stay on book");
+        assert!((tob.bid_px - 7350.0).abs() < 1e-6);
+        assert!((tob.bid_sz - 1.25).abs() < 1e-6);
+
+        // delta 更新：`n: 0, sz: 0.8` 必须保留更新；`n: 3, sz: 0.0` 才清档
+        ob.apply_delta(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
+                timestamp: 200,
+                levels: [
+                    vec![
+                        RawBookLevel::Obj {
+                            px: 7350.1,
+                            sz: 0.8,
+                            n: Some(0),
+                        },
+                        RawBookLevel::Obj {
+                            px: 7350.0,
+                            sz: 0.0,
+                            n: Some(3),
+                        },
+                    ],
+                    vec![],
+                ],
+            },
+            t0 + Duration::from_millis(5),
+        );
+        let tob2 = ob.top_of_book().unwrap();
+        assert!((tob2.bid_px - 7350.1).abs() < 1e-6);
+        assert!((tob2.bid_sz - 0.8).abs() < 1e-6);
+    }
 }

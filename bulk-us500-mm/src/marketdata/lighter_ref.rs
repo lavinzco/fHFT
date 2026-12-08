@@ -62,26 +62,28 @@ impl LighterRefBook {
         self.asks.clear();
         Self::apply_side(&mut self.bids, ob.get("bids"), true);
         Self::apply_side(&mut self.asks, ob.get("asks"), true);
-        self.last_nonce = ob.get("nonce").and_then(Value::as_i64);
-        self.initialized = true;
+        self.last_nonce = parse_i64(ob.get("nonce"));
+        self.initialized = self.last_nonce.is_some();
     }
 
-    /// 返回 false 表示发生 begin_nonce 断层，调用方必须重订快照
+    /// 返回 false 表示发生 begin_nonce 断层或缺失，调用方必须重订快照
     pub fn apply_delta(&mut self, ob: &Value) -> bool {
         if !self.initialized {
             return false;
         }
-        let begin_nonce = ob.get("begin_nonce").and_then(Value::as_i64);
-        if let (Some(prev), Some(begin)) = (self.last_nonce, begin_nonce) {
-            if begin != prev {
-                return false;
-            }
+        let begin_nonce = parse_i64(ob.get("begin_nonce"));
+        let next_nonce = parse_i64(ob.get("nonce"));
+        let (Some(prev), Some(begin), Some(next)) = (self.last_nonce, begin_nonce, next_nonce) else {
+            self.clear();
+            return false;
+        };
+        if begin != prev || next < begin {
+            self.clear();
+            return false;
         }
         Self::apply_side(&mut self.bids, ob.get("bids"), false);
         Self::apply_side(&mut self.asks, ob.get("asks"), false);
-        if let Some(n) = ob.get("nonce").and_then(Value::as_i64) {
-            self.last_nonce = Some(n);
-        }
+        self.last_nonce = Some(next);
         true
     }
 
@@ -128,6 +130,12 @@ fn parse_num(v: Option<&Value>) -> Option<f64> {
         .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
 }
 
+fn parse_i64(v: Option<&Value>) -> Option<i64> {
+    let v = v?;
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+}
+
 async fn fetch_lighter_market_id(client: &Client, rest_url: &str, symbol: &str) -> Result<u64> {
     let raw: Value = client
         .get(rest_url)
@@ -157,6 +165,7 @@ pub fn spawn_lighter_ref_task(
         };
 
         let mut book = LighterRefBook::default();
+        let mut disconnected_at: Option<Instant> = None;
 
         loop {
             let market_id = match fetch_lighter_market_id(&http, &rest_details_url, &symbol).await {
@@ -182,15 +191,31 @@ pub fn spawn_lighter_ref_task(
                         "type": "subscribe",
                         "channel": ob_channel
                     });
-                    if write.send(Message::Text(sub.to_string())).await.is_err() {
+                    if let Err(e) = write.send(Message::Text(sub.to_string())).await {
+                        disconnected_at.get_or_insert_with(Instant::now);
+                        tracing::warn!(
+                            error = %e,
+                            symbol = %symbol,
+                            market_id,
+                            "Lighter ref WS subscribe send failed; reconnecting"
+                        );
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
-                    tracing::info!(
-                        symbol = %symbol,
-                        market_id,
-                        "connected read-only Lighter slow reference feed"
-                    );
+                    if let Some(t_disc) = disconnected_at.take() {
+                        tracing::warn!(
+                            symbol = %symbol,
+                            market_id,
+                            reconnect_ms = t_disc.elapsed().as_secs_f64() * 1000.0,
+                            "Lighter ref WS reconnected after disconnect"
+                        );
+                    } else {
+                        tracing::info!(
+                            symbol = %symbol,
+                            market_id,
+                            "connected read-only Lighter slow reference feed"
+                        );
+                    }
 
                     let mut ping = tokio::time::interval(Duration::from_secs(30));
                     let idle = tokio::time::sleep(Duration::from_secs(45));
@@ -228,7 +253,13 @@ pub fn spawn_lighter_ref_task(
                                         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
                                         if ty == "ping" {
                                             let pong = json!({"type": "pong"});
-                                            if write.send(Message::Text(pong.to_string())).await.is_err() {
+                                            if let Err(e) = write.send(Message::Text(pong.to_string())).await {
+                                                tracing::warn!(
+                                                    error = %e,
+                                                    symbol = %symbol,
+                                                    market_id,
+                                                    "Lighter ref WS app-pong send failed; reconnecting"
+                                                );
                                                 break;
                                             }
                                             continue;
@@ -257,6 +288,11 @@ pub fn spawn_lighter_ref_task(
                                                     if write.send(Message::Text(unsub.to_string())).await.is_err()
                                                         || write.send(Message::Text(resub.to_string())).await.is_err()
                                                     {
+                                                        tracing::warn!(
+                                                            symbol = %symbol,
+                                                            market_id,
+                                                            "Lighter ref WS resubscribe send failed; reconnecting"
+                                                        );
                                                         break;
                                                     }
                                                     continue;
@@ -310,8 +346,10 @@ pub fn spawn_lighter_ref_task(
                             }
                         }
                     }
+                    disconnected_at = Some(Instant::now());
                 }
                 Err(e) => {
+                    disconnected_at.get_or_insert_with(Instant::now);
                     tracing::warn!(
                         error = %e,
                         symbol = %symbol,
@@ -547,6 +585,14 @@ impl LighterMomentumGuard {
             return 0.0;
         };
         if anchor.at == latest.at || anchor.mid <= 0.0 {
+            return 0.0;
+        }
+        // 锚点最大年龄上限（默认 3 * window，下限 600ms）：
+        // 防止 Lighter 平淡期数秒无推送后推来 1 帧补涨帧，将 4 秒慢漂移误判为 200ms 闪崩快撤单！
+        let max_anchor_age = window
+            .saturating_mul(3)
+            .max(Duration::from_millis(600));
+        if now.saturating_duration_since(anchor.at) > max_anchor_age {
             return 0.0;
         }
         ((latest.mid - anchor.mid) / anchor.mid) * 10_000.0
@@ -808,5 +854,30 @@ mod tests {
         assert!(!state.cancel_ask);
         assert!(state.pause_bid);
         assert_eq!(state.bid_cancel_reason, "lighter_fast_window");
+    }
+
+    #[test]
+    fn multi_second_quiet_drift_does_not_misfire_fast_200ms_cancel() {
+        let t0 = Instant::now();
+        let mut g = momentum();
+        let px0 = 7350.0;
+        let _ = g.observe(Some(sample(px0, t0)), t0);
+
+        // 1.5s 静默后温和漂移 +2.2 bps：超过快窗锚点年龄上限 (600ms)，不得误发 200ms 紧急撤单，仅走慢窗退边 (+1.0 bps)
+        let t_1p5s = t0 + Duration::from_millis(1500);
+        let drift_2p2 = px0 * (1.0 + 2.2 / 10_000.0);
+        let st_mid = g.observe(Some(sample(drift_2p2, t_1p5s)), t_1p5s);
+        assert!(!st_mid.cancel_ask, "1.5s gap must not misfire 200ms fast cancel");
+        assert!(!st_mid.pause_ask);
+        assert!((st_mid.extra_ask_edge_bps - 1.0).abs() < 1e-9);
+
+        // 4.5s 长静默后补推 +2.3 bps：连慢窗锚点年龄上限 (3000ms) 也已超过，快慢窗均不误撤单（交由 120s EMA 基差处理）
+        let mut g2 = momentum();
+        let _ = g2.observe(Some(sample(px0, t0)), t0);
+        let t_4p5s = t0 + Duration::from_millis(4500);
+        let st_long_gap = g2.observe(Some(sample(drift_2p2, t_4p5s)), t_4p5s);
+        assert!(!st_long_gap.cancel_ask);
+        assert!(!st_long_gap.pause_ask);
+        assert_eq!(st_long_gap.extra_ask_edge_bps, 0.0);
     }
 }

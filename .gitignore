@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+/bulk-us500-mm/target/
+
+# Secrets & local runtime configs (NEVER commit credentials)
+.env
+.env.*
+!.env.example
+config.toml
+!config.example.toml
+
+# Live / shadow telemetry & dual-record outputs
+*.jsonl
+*.log
+*.out
+/logs/
+/bulk-us500-mm/logs/
+
+# Native shared libraries
+*.so
+*.dll
+*.dylib
