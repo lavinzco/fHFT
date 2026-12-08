@@ -13,8 +13,8 @@ hl_ws_url = "wss://api.hyperliquid.xyz/ws"
 hl_ref_coin = "xyz:SP500"
 
 [quote]
-# BULK 盘口点差低于此阈值时暂停新建仓报价，仅允许 reduce_only 减仓
-min_spread_bps = 0.40
+# BULK 盘口点差低于此阈值时暂停新建仓报价（BULK 实测中位数点差 0.25 bps，设 0.22 bps 覆盖常态盘口稳拿 -0.5 bps 返佣）
+min_spread_bps = 0.22
 # 每侧挂单档位数（沙盒建议 1 或 2）
 levels_per_side = 1
 # 单档名义额（略高于 minNotional=$50 防精度截断拒单）
@@ -33,16 +33,19 @@ allow_alo_slide = false
 allow_improve_bbo_in_normal = false
 # 慢基差公允价偏移权重（0.0 = 纯作熔断不偏移，初期建议 0.0~0.25）
 ref_basis_skew_weight = 0.0
-# 美东开盘首小时（09:30-10:30 ET，自动 EST/EDT）防毒：抬高最小点差并加双边 edge
+# 美东开盘首小时（09:30-10:30 ET，自动 EST/EDT）防毒：温和抬高入门点差至 0.38 bps，保持 0.0 extra_edge 贴 L1 抢队首
 open_hour_defense_enabled = true
-open_hour_min_spread_bps = 0.80
-open_hour_extra_edge_bps = 0.20
+open_hour_min_spread_bps = 0.38
+open_hour_extra_edge_bps = 0.0
 # 点差门控退出迟滞比例（已在场活单仅在点差跌破 min_spread * 0.55 时撤出，根治临界闪烁耗尽令牌桶与丢排位）
 spread_exit_ratio = 0.55
 # 同 Tick 队列优先级保护：目标价不变且在场剩余量 >= 40% 时绝不撤重挂排到队尾
 same_px_keep_min_size_ratio = 0.40
 # 自动清尘净额对齐（消除 ~$0.05 残渣碎仓污染老化计时器）
 enable_dust_netting = true
+# 宽点差 (>= 0.38 bps) 且持整档仓位 (>= $52.5) 时，仅允许减仓侧向内贴 1 Tick 抢队首加速平仓周转（受 0.15 bps 死区锁定永不追价螺旋）
+allow_reduce_1tick_improve = true
+reduce_improve_min_spread_bps = 0.38
 
 [inventory]
 # 单币最大净库存硬上限（USD，约 0.6x~0.8x 沙盒本金）
@@ -66,8 +69,8 @@ long_aging_max_extra_skew_bps = 1.20
 short_aging_start_secs = 900
 short_aging_skew_bps_per_min = 0.04
 short_aging_max_extra_skew_bps = 1.20
-# 同侧成交后冷却（ms）与连续被扫阶梯外退（阻断同一价位连续补单喂毒流）
-post_fill_same_side_cooldown_ms = 1500
+# 同侧成交后冷却（ms）与连续同向被扫阶梯外退（双边交替成交自动清零连击，不拖慢正常双边周转）
+post_fill_same_side_cooldown_ms = 1200
 post_fill_window_secs = 20
 post_fill_step_back_bps = 0.25
 post_fill_max_step_back_bps = 0.75

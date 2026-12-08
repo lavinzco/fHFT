@@ -393,20 +393,38 @@ pub fn compute_quotes_with_defense(
     let raw_bid_l1 = tob.bid_px * (1.0 + (total_shift_bps - bid_edge_bps) / 10_000.0);
     let raw_ask_l1 = tob.ask_px * (1.0 + (total_shift_bps + ask_edge_bps) / 10_000.0);
 
-    // 4. 严格 Post-Only (ALO) 限位 + 常规模式防自我抬价螺旋钳位：
-    // - 常规模式（非 ForceReduceOnly 且 !allow_improve_bbo_in_normal）：
-    //   买单硬钳位 <= 外部真买一（tob.bid_px），卖单硬钳位 >= 外部真卖一（tob.ask_px），
-    //   绝不允许 +skew 叠加在顶档上自我爬坡或被 8ms 抢跑机器人牵引压死点差。
-    // - 强制减仓模式（ForceReduceOnly）：允许贴近对手盘 1 tick 以加速卸仓（仍严格 ALO）。
-    let bid_upper_bound = if !force_flatten && !q_cfg.allow_improve_bbo_in_normal {
-        tob.bid_px.min(tob.ask_px - rules.tick_size)
-    } else {
+    // 4. 严格 Post-Only (ALO) 限位 + 常规模式防自我抬价螺旋钳位 + 方案 B 减仓侧 1-Tick 抢队首：
+    // - 加仓侧 / 空仓态（非 ForceReduceOnly 且 !allow_improve_bbo_in_normal）：
+    //   严格硬钳位 `买单 <= tob.bid_px`、`卖单 >= tob.ask_px`，绝不抬价螺旋。
+    // - 方案 B 减仓侧快速周转（`allow_reduce_1tick_improve`）：
+    //   当且仅当持有至少 1 整档真实仓位（`|net_notional| >= minNotional * 1.05`，如 >= $52.5）且外部点差 >= `reduce_improve_min_spread_bps`
+    //   （且点差至少 >= 3 ticks 保证绝不撞盘）时，唯独减仓侧上限放宽 **至多 1 Tick**（`tob.bid_px + tick` 或 `tob.ask_px - tick`）：
+    //   1) 仅花 0.0014 bps 即可跳过 $123k+ 被动深度排到全市场 #1 优先出清存量仓位，大幅缩短持仓半衰期并提升双边周转；
+    //   2) 因为至多进 1 Tick (0.0014 bps) << `price_hysteresis_bps` (0.15 bps ≈ 109 ticks)，即便 8ms 抢跑机器人顶高 1 Tick，
+    //      下一周期价差仅 2 Ticks (0.0028 bps < 0.15 bps)，`within_hysteresis` 强制返回 `Keep` 锁死不动，数学上 100% 杜绝追价螺旋！
+    let min_reduce_lot_usd = rules.min_notional * 1.05;
+    let wide_enough_for_1tick = tob.spread_bps >= q_cfg.reduce_improve_min_spread_bps
+        && (tob.ask_px - tob.bid_px) >= rules.tick_size * 3.0;
+    let can_bid_reduce_1tick = q_cfg.allow_reduce_1tick_improve
+        && wide_enough_for_1tick
+        && net_notional <= -min_reduce_lot_usd;
+    let can_ask_reduce_1tick = q_cfg.allow_reduce_1tick_improve
+        && wide_enough_for_1tick
+        && net_notional >= min_reduce_lot_usd;
+
+    let bid_upper_bound = if force_flatten || q_cfg.allow_improve_bbo_in_normal {
         tob.ask_px - rules.tick_size
-    };
-    let ask_lower_bound = if !force_flatten && !q_cfg.allow_improve_bbo_in_normal {
-        tob.ask_px.max(tob.bid_px + rules.tick_size)
+    } else if can_bid_reduce_1tick {
+        (tob.bid_px + rules.tick_size).min(tob.ask_px - rules.tick_size)
     } else {
+        tob.bid_px.min(tob.ask_px - rules.tick_size)
+    };
+    let ask_lower_bound = if force_flatten || q_cfg.allow_improve_bbo_in_normal {
         tob.bid_px + rules.tick_size
+    } else if can_ask_reduce_1tick {
+        (tob.ask_px - rules.tick_size).max(tob.bid_px + rules.tick_size)
+    } else {
+        tob.ask_px.max(tob.bid_px + rules.tick_size)
     };
 
     let mut bid_l1 = rules.round_bid_px(raw_bid_l1.min(bid_upper_bound));
@@ -688,6 +706,8 @@ mod tests {
                 spread_exit_ratio: 0.55,
                 same_px_keep_min_size_ratio: 0.40,
                 enable_dust_netting: true,
+                allow_reduce_1tick_improve: true,
+                reduce_improve_min_spread_bps: 0.38,
             },
             InventoryConfig {
                 hard_cap_usd: 250.0,
@@ -1129,7 +1149,7 @@ mod tests {
         assert!(l1_px(&with_asym.bid_action) < l1_px(&no_asym.bid_action));
         assert!((l1_px(&with_asym.ask_action) - l1_px(&no_asym.ask_action)).abs() < 1e-9);
         assert!(l1_px(&with_asym.bid_action) <= tob.bid_px + 1e-9);
-        assert!(l1_px(&with_asym.ask_action) >= tob.ask_px - 1e-9);
+        assert!((l1_px(&with_asym.ask_action) - (tob.ask_px - rules.tick_size)).abs() < 1e-9);
     }
 
     #[test]
@@ -1330,6 +1350,63 @@ mod tests {
         assert!(
             l1_px(&d_aged.ask_action) > l1_px(&d_fresh.ask_action),
             "aged short must push ask higher to stop adding short risk"
+        );
+    }
+
+    #[test]
+    fn reduce_1tick_improve_jumps_queue_for_full_lot_and_stays_immune_to_penny_bot_spiral() {
+        let (mut q_cfg, i_cfg, rules) = test_cfgs();
+        q_cfg.levels_per_side = 1;
+        // 外部宽点差盘口 [7265.961, 7266.859] (1.236 bps)，持有整 1 档 -$60 空仓 (>= $52.5 门槛)
+        let tob1 = TopOfBook {
+            bid_px: 7265.961,
+            bid_sz: 15.0, // ~$109k 深买盘
+            ask_px: 7266.859,
+            ask_sz: 15.0,
+            mid_px: 7266.410,
+            spread_bps: 1.236,
+        };
+        let short_1lot = InventoryState {
+            net_size: -60.0 / 7266.410,
+            avg_entry_px: 7266.410,
+            ..Default::default()
+        };
+
+        let (d1, h1) = compute_quotes(
+            &tob1,
+            &RefBasisState::default(),
+            &short_1lot,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+        // 1. 减仓买单精确只进 1 Tick 到 7265.962（抢到 $109k 买一队首），绝不多跳；加仓卖单严格 > 外部卖一
+        assert!((l1_px(&d1.bid_action) - 7265.962).abs() < 1e-9);
+        assert!(l1_px(&d1.ask_action) > tob1.ask_px);
+
+        // 2. 模拟 8ms 抢跑机器人立刻顶高 1 Tick 到 7265.963：
+        // 因为 7265.964 与我方在场 7265.962 仅差 2 Ticks (0.0028 bps << 0.15 bps 死区)，必须返回 Keep 拒绝追价螺旋！
+        let tob_pennied = TopOfBook {
+            bid_px: 7265.963,
+            ..tob1
+        };
+        let (d2, _) = compute_quotes(
+            &tob_pennied,
+            &RefBasisState::default(),
+            &short_1lot,
+            &rules,
+            &h1,
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+        assert!(
+            matches!(d2.bid_action, SideAction::Keep),
+            "must lock in place and never spiral-chase an 8ms penny-jumping bot"
         );
     }
 }

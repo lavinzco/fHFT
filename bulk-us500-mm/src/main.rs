@@ -254,8 +254,11 @@ impl PostFillSideGuard {
     fn record_fill(&mut self, is_buy: bool, now: Instant) {
         if is_buy {
             self.buy_fills.push_back(now);
+            // 对侧成交代表健康的双边做市往返（BUY <-> SELL ping-pong），立即清零对侧单边连击计数以全速吃返佣！
+            self.sell_fills.clear();
         } else {
             self.sell_fills.push_back(now);
+            self.buy_fills.clear();
         }
     }
 
@@ -294,8 +297,12 @@ impl PostFillSideGuard {
 
         let step = i_cfg.post_fill_step_back_bps.max(0.0);
         let cap = i_cfg.post_fill_max_step_back_bps.max(0.0);
-        let extra_bid = ((self.buy_fills.len() as f64) * step).min(cap);
-        let extra_ask = ((self.sell_fills.len() as f64) * step).min(cap);
+        // 首笔正常成交在 1.2s 微冷却后仍以 0.00 bps 回到 L1 队首保证成交率；
+        // 仅在同一方向 20s 内未发生对侧平仓、连续挨第 2/3/4 枪（如 13:27 单边吸筹盘）时才阶梯外退 +0.25 / +0.50 / +0.75 bps！
+        let buy_streak = self.buy_fills.len().saturating_sub(1);
+        let sell_streak = self.sell_fills.len().saturating_sub(1);
+        let extra_bid = ((buy_streak as f64) * step).min(cap);
+        let extra_ask = ((sell_streak as f64) * step).min(cap);
 
         LocalMicroDefense {
             pause_bid,
@@ -2603,22 +2610,30 @@ mod tests {
         let mut pfg = PostFillSideGuard::default();
         let t0 = Instant::now();
 
-        // 模拟 13:27:41 HKT 卖单被吃：1500ms 内卖侧必须暂停补新仓，且 20s 窗内阶梯外退 +0.25 bps
+        // 1. 首笔卖单成交：1200ms 内短暂暂停同侧补仓，冷却结束后首笔不附加外退 (0.0 bps) 以保持顶档成交率
         pfg.record_fill(false, t0);
         let d_immediate = pfg.evaluate(t0 + Duration::from_millis(250), &cfg.inventory);
         assert!(d_immediate.pause_ask);
         assert!(!d_immediate.pause_bid);
-        assert!((d_immediate.extra_ask_edge_bps - 0.25).abs() < 1e-9);
+        assert_eq!(d_immediate.extra_ask_edge_bps, 0.0);
 
-        // 6s 后再被扫第 2 笔：冷却期过后仍叠加 +0.50 bps 外退，拒绝原地 7241.292 无限喂单
+        // 2. 6s 后同侧连续挨第 2 枪（无买单往返）：激活单边连击退避 +0.25 bps；第 3 枪升至 +0.50 bps
         let t1 = t0 + Duration::from_secs(6);
         pfg.record_fill(false, t1);
-        let d_after_cd = pfg.evaluate(t1 + Duration::from_millis(1600), &cfg.inventory);
-        assert!(!d_after_cd.pause_ask);
-        assert!((d_after_cd.extra_ask_edge_bps - 0.50).abs() < 1e-9);
+        let d_streak2 = pfg.evaluate(t1 + Duration::from_millis(1300), &cfg.inventory);
+        assert!(!d_streak2.pause_ask);
+        assert!((d_streak2.extra_ask_edge_bps - 0.25).abs() < 1e-9);
 
-        // 25s 后窗口过期清零
-        let d_expired = pfg.evaluate(t1 + Duration::from_secs(25), &cfg.inventory);
-        assert_eq!(d_expired.extra_ask_edge_bps, 0.0);
+        let t2 = t0 + Duration::from_secs(12);
+        pfg.record_fill(false, t2);
+        let d_streak3 = pfg.evaluate(t2 + Duration::from_millis(1300), &cfg.inventory);
+        assert!((d_streak3.extra_ask_edge_bps - 0.50).abs() < 1e-9);
+
+        // 3. 一旦发生对侧买单成交（双边健康往返），卖侧连击退避立即清零！
+        let t3 = t0 + Duration::from_secs(14);
+        pfg.record_fill(true, t3);
+        let d_pingpong = pfg.evaluate(t3 + Duration::from_millis(1300), &cfg.inventory);
+        assert_eq!(d_pingpong.extra_ask_edge_bps, 0.0);
+        assert_eq!(d_pingpong.extra_bid_edge_bps, 0.0);
     }
 }

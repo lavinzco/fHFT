@@ -40,11 +40,11 @@ fn default_open_hour_defense_enabled() -> bool {
 }
 
 fn default_open_hour_min_spread_bps() -> f64 {
-    0.80
+    0.38
 }
 
 fn default_open_hour_extra_edge_bps() -> f64 {
-    0.20
+    0.0
 }
 
 fn default_asym_retreat_start_ratio() -> f64 {
@@ -119,6 +119,14 @@ fn default_enable_dust_netting() -> bool {
     true
 }
 
+fn default_allow_reduce_1tick_improve() -> bool {
+    true
+}
+
+fn default_reduce_improve_min_spread_bps() -> f64 {
+    0.38
+}
+
 fn default_short_aging_start_secs() -> u64 {
     900
 }
@@ -132,7 +140,7 @@ fn default_short_aging_max_extra_skew_bps() -> f64 {
 }
 
 fn default_post_fill_same_side_cooldown_ms() -> u64 {
-    1500
+    1200
 }
 
 fn default_post_fill_window_secs() -> u64 {
@@ -316,6 +324,12 @@ pub struct QuoteConfig {
     /// 自动清尘对齐：持 ~1 档仓位平仓或存在 < $12.5 碎仓时自动微调对侧挂单量使成交后净仓精确归零。
     #[serde(default = "default_enable_dust_netting")]
     pub enable_dust_netting: bool,
+    /// 宽点差下仅允许减仓侧（持仓 >= 1.05 * minNotional 且点差 >= reduce_improve_min_spread_bps）向内贴 1 Tick 抢占队首加速周转；
+    /// 加仓侧与空仓态仍严格 <= 外部买一 / >= 外部卖一，且 1 Tick (0.0014 bps) << 0.15 bps 价格死区，数学上免疫 8ms 抢跑机器人追价螺旋。
+    #[serde(default = "default_allow_reduce_1tick_improve")]
+    pub allow_reduce_1tick_improve: bool,
+    #[serde(default = "default_reduce_improve_min_spread_bps")]
+    pub reduce_improve_min_spread_bps: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -528,9 +542,12 @@ mod tests {
         assert!((cfg.inventory.hard_cap_usd - 250.0).abs() < 1e-9);
         assert!((cfg.inventory.hard_cap_buffer_ratio - 1.15).abs() < 1e-9);
         assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);
+        assert!((cfg.quote.min_spread_bps - 0.22).abs() < 1e-9);
         assert!(cfg.quote.open_hour_defense_enabled);
-        assert!((cfg.quote.open_hour_min_spread_bps - 0.80).abs() < 1e-9);
-        assert!((cfg.quote.open_hour_extra_edge_bps - 0.20).abs() < 1e-9);
+        assert!((cfg.quote.open_hour_min_spread_bps - 0.38).abs() < 1e-9);
+        assert!((cfg.quote.open_hour_extra_edge_bps - 0.0).abs() < 1e-9);
+        assert!(cfg.quote.allow_reduce_1tick_improve);
+        assert!((cfg.quote.reduce_improve_min_spread_bps - 0.38).abs() < 1e-9);
         assert!((cfg.inventory.asym_retreat_start_ratio - 0.20).abs() < 1e-9);
         assert!((cfg.inventory.asym_retreat_min_bps - 0.20).abs() < 1e-9);
         assert!((cfg.inventory.asym_retreat_max_bps - 0.60).abs() < 1e-9);
@@ -618,8 +635,9 @@ est_maker_rebate_bps = 0.5
         assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);
         assert!(!cfg.quote.allow_improve_bbo_in_normal);
         assert!(cfg.quote.open_hour_defense_enabled);
-        assert!((cfg.quote.open_hour_min_spread_bps - 0.80).abs() < 1e-9);
-        assert!((cfg.quote.open_hour_extra_edge_bps - 0.20).abs() < 1e-9);
+        assert!((cfg.quote.open_hour_min_spread_bps - 0.38).abs() < 1e-9);
+        assert!((cfg.quote.open_hour_extra_edge_bps - 0.0).abs() < 1e-9);
+        assert!(cfg.quote.allow_reduce_1tick_improve);
         assert!((cfg.inventory.asym_retreat_start_ratio - 0.20).abs() < 1e-9);
         assert!((cfg.risk.ref_basis_ema_secs - 60.0).abs() < 1e-9);
         assert_eq!(cfg.risk.ref_basis_warmup_secs, 60);
