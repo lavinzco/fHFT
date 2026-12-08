@@ -37,6 +37,12 @@ ref_basis_skew_weight = 0.0
 open_hour_defense_enabled = true
 open_hour_min_spread_bps = 0.80
 open_hour_extra_edge_bps = 0.20
+# 点差门控退出迟滞比例（已在场活单仅在点差跌破 min_spread * 0.55 时撤出，根治临界闪烁耗尽令牌桶与丢排位）
+spread_exit_ratio = 0.55
+# 同 Tick 队列优先级保护：目标价不变且在场剩余量 >= 40% 时绝不撤重挂排到队尾
+same_px_keep_min_size_ratio = 0.40
+# 自动清尘净额对齐（消除 ~$0.05 残渣碎仓污染老化计时器）
+enable_dust_netting = true
 
 [inventory]
 # 单币最大净库存硬上限（USD，约 0.6x~0.8x 沙盒本金）
@@ -53,11 +59,18 @@ flatten_extra_skew_bps = 0.30
 asym_retreat_start_ratio = 0.20
 asym_retreat_min_bps = 0.20
 asym_retreat_max_bps = 0.60
-# 多头持仓老化阈值（秒）：因 BULK 多头每小时付 +0.125 bps 资金费，超时加速出清
+# 多头/空头对称持仓老化阈值（秒）：超时未平则加速出清防止单边慢趋势抽血
 long_aging_start_secs = 900
-# 超过老化阈值后，每分钟额外施加的卖侧偏斜（bps/min）
 long_aging_skew_bps_per_min = 0.04
 long_aging_max_extra_skew_bps = 1.20
+short_aging_start_secs = 900
+short_aging_skew_bps_per_min = 0.04
+short_aging_max_extra_skew_bps = 1.20
+# 同侧成交后冷却（ms）与连续被扫阶梯外退（阻断同一价位连续补单喂毒流）
+post_fill_same_side_cooldown_ms = 1500
+post_fill_window_secs = 20
+post_fill_step_back_bps = 0.25
+post_fill_max_step_back_bps = 0.75
 
 [risk]
 hourly_loss_limit_usd = 10.0
@@ -84,6 +97,20 @@ lighter_slow_retreat_bps = 2.0
 lighter_slow_retreat_edge_bps = 1.0
 lighter_slow_cancel_bps = 3.0
 lighter_one_sided_cooldown_ms = 1000
+# BULK 原生前 5 档盘口深度失衡（OBI）与 1s 渐进波动率加宽（在 5.0 bps 硬冷却前平滑保护加仓侧）
+obi_levels = 5
+obi_retreat_trigger = 0.60
+obi_max_retreat_bps = 0.45
+obi_pause_trigger = 0.90
+local_vol_widen_start_bps = 1.20
+local_vol_widen_max_bps = 0.80
+# 盘口推断成交流毒性（2s 大额扫单 708424 + 60s 持续单边 TWAP 巨鲸 242）
+trade_sweep_window_ms = 2000
+trade_sweep_pause_notional_usd = 20000.0
+twap_window_secs = 60
+twap_min_notional_usd = 30000.0
+twap_imbalance_trigger = 0.65
+twap_retreat_bps = 0.40
 # 硬上限强制减仓超时（秒）：超时仍高于硬上限阈值则升级为 CancelAllHardHalt
 flatten_timeout_secs = 120
 # 强制减仓模式周期性状态日志间隔（秒）

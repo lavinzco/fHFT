@@ -1,4 +1,4 @@
-use crate::protocol::types::WsFill;
+use crate::protocol::types::{AccountMargin, WsFill};
 use anyhow::Result;
 use chrono::Utc;
 use serde::Serialize;
@@ -56,6 +56,23 @@ enum LedgerEvent<'a> {
         p95_ms: f64,
         p99_ms: f64,
     },
+    AccountSnapshot {
+        ts_utc: String,
+        source: &'a str,
+        symbol: &'a str,
+        total_margin: f64,
+        available_margin: f64,
+        transferable_balance: f64,
+        notional: f64,
+        realized_pnl: f64,
+        unrealized_pnl: f64,
+        fees: f64,
+        funding: f64,
+        execution_impact: f64,
+        net_size: f64,
+        avg_entry_px: f64,
+        open_orders: usize,
+    },
 }
 
 pub struct DualLedger {
@@ -90,6 +107,37 @@ impl DualLedger {
         if self.rtt_samples_ms.len() >= 100 {
             self.flush_latency_quantiles();
         }
+    }
+
+    /// 持久化账户快照分项（total_margin / realized_pnl / unrealized_pnl / fees / funding），
+    /// 彻底解决 margin Δ 无法与资金费/未实现盈亏/残渣仓拆干净的数据缺口。
+    pub fn record_account_snapshot(
+        &mut self,
+        source: &str,
+        symbol: &str,
+        margin: &AccountMargin,
+        net_size: f64,
+        avg_entry_px: f64,
+        open_orders: usize,
+    ) {
+        self.pure_funding_usd = margin.funding;
+        self.write_line(&LedgerEvent::AccountSnapshot {
+            ts_utc: Utc::now().to_rfc3339(),
+            source,
+            symbol,
+            total_margin: margin.total_margin,
+            available_margin: margin.available_margin,
+            transferable_balance: margin.transferable_balance,
+            notional: margin.notional,
+            realized_pnl: margin.realized_pnl,
+            unrealized_pnl: margin.unrealized_pnl,
+            fees: margin.fees,
+            funding: margin.funding,
+            execution_impact: margin.execution_impact,
+            net_size,
+            avg_entry_px,
+            open_orders,
+        });
     }
 
     /// 幂等记录成交（以 tradeId = slot:seq 去重）并排期 1s / 5s / 30s Markout 采样。

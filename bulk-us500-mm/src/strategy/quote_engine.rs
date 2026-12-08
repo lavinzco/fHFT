@@ -18,8 +18,10 @@ pub struct InventoryState {
     /// 正多负空（合约张数）
     pub net_size: f64,
     pub avg_entry_px: f64,
-    /// 当前净多头连续持有起始时间（Unix 纳秒）；空仓或空头时为 None
+    /// 当前净多头连续持有起始时间（Unix 纳秒）；空仓/碎仓或空头时为 None
     pub long_held_since_ns: Option<u64>,
+    /// 当前净空头连续持有起始时间（Unix 纳秒）；空仓/碎仓或多头时为 None
+    pub short_held_since_ns: Option<u64>,
     /// 最近一次权威账户快照的账户总权益（margin.total_margin），用于合理性校验
     pub account_equity_usd: Option<f64>,
     /// 最近一次权威账户快照上报的账户总名义额（margin.notional），用于交叉核对
@@ -80,8 +82,14 @@ pub struct QuoteDefense {
     pub is_open_hour: bool,
     pub pause_bid: bool,
     pub pause_ask: bool,
+    /// 当前买/卖侧是否已有真实在场活单（用于点差退出迟滞，避免 0.39<->0.41 bps 临界闪烁撤挂）
+    pub has_resting_bid: bool,
+    pub has_resting_ask: bool,
     pub lighter_extra_bid_edge_bps: f64,
     pub lighter_extra_ask_edge_bps: f64,
+    /// BULK 原生微结构退避（OBI + 1s 渐进波动 + 同侧成交阶梯退避 + 60s TWAP 巨鲸），仅作用于加仓侧
+    pub local_extra_bid_edge_bps: f64,
+    pub local_extra_ask_edge_bps: f64,
     pub basis_deadband_bps: f64,
     pub basis_retreat_trigger_bps: f64,
     pub basis_retreat_bps: f64,
@@ -93,8 +101,12 @@ impl Default for QuoteDefense {
             is_open_hour: false,
             pause_bid: false,
             pause_ask: false,
+            has_resting_bid: false,
+            has_resting_ask: false,
             lighter_extra_bid_edge_bps: 0.0,
             lighter_extra_ask_edge_bps: 0.0,
+            local_extra_bid_edge_bps: 0.0,
+            local_extra_ask_edge_bps: 0.0,
             basis_deadband_bps: 0.6,
             basis_retreat_trigger_bps: 1.5,
             basis_retreat_bps: 0.8,
@@ -175,9 +187,27 @@ pub fn compute_quotes_with_defense(
     } else {
         q_cfg.min_spread_bps
     };
+    let exit_ratio = if q_cfg.spread_exit_ratio > 0.0 && q_cfg.spread_exit_ratio <= 1.0 {
+        q_cfg.spread_exit_ratio
+    } else {
+        1.0
+    };
+    let exit_min_spread_bps = eff_min_spread_bps * exit_ratio;
+    let dust_cutoff_usd = (rules.min_notional * 0.25).max(10.0);
 
-    // 1. 决定允许挂单的方向与 reduce_only 标记
-    let spread_ok = tob.spread_bps >= eff_min_spread_bps;
+    // 1. 决定允许挂单的方向与 reduce_only 标记（带点差进出迟滞，根治临界闪烁耗尽令牌桶）
+    let enter_spread_ok = tob.spread_bps >= eff_min_spread_bps;
+    let bid_spread_ok = if defense.has_resting_bid {
+        tob.spread_bps >= exit_min_spread_bps
+    } else {
+        enter_spread_ok
+    };
+    let ask_spread_ok = if defense.has_resting_ask {
+        tob.spread_bps >= exit_min_spread_bps
+    } else {
+        enter_spread_ok
+    };
+    let spread_ok = bid_spread_ok || ask_spread_ok;
     let mut allow_bid;
     let mut allow_ask;
     let mut bid_reduce_only = false;
@@ -198,17 +228,17 @@ pub fn compute_quotes_with_defense(
             allow_ask = false;
         }
     } else {
-        allow_bid = spread_ok;
-        allow_ask = spread_ok;
+        allow_bid = bid_spread_ok;
+        allow_ask = ask_spread_ok;
 
-        if !spread_ok {
-            if inv.net_size < -1e-12 {
-                allow_bid = true;
-                bid_reduce_only = true;
-            } else if inv.net_size > 1e-12 {
-                allow_ask = true;
-                ask_reduce_only = true;
-            }
+        // 窄点差时仅在真实持仓 >= minNotional（非 $0.05 残渣碎仓）时开启 reduce_only 减仓侧
+        if !bid_spread_ok && net_notional <= -rules.min_notional {
+            allow_bid = true;
+            bid_reduce_only = true;
+        }
+        if !ask_spread_ok && net_notional >= rules.min_notional {
+            allow_ask = true;
+            ask_reduce_only = true;
         }
 
         // 2. 70% 软上限单边保护：超限后只允许减仓侧报价
@@ -222,25 +252,47 @@ pub fn compute_quotes_with_defense(
             bid_reduce_only = true;
         }
 
-        // Lighter 快/慢窗毒性：只停毒侧，不动另一侧。强制减仓时不打断卸仓。
-        if defense.pause_bid {
+        // Lighter 快/慢窗或本地微结构极端毒性：只停毒侧（加仓侧），不阻断强制减仓。
+        if defense.pause_bid && !bid_reduce_only {
             allow_bid = false;
         }
-        if defense.pause_ask {
+        if defense.pause_ask && !ask_reduce_only {
             allow_ask = false;
         }
     }
 
-    // 3. 库存偏斜 + 多头持仓老化衰减（防 +0.125 bps/h 资金费侵蚀）+ 硬上限减仓主动偏斜
-    let mut skew_bps = inv_ratio * i_cfg.base_skew_bps_at_full;
-    if inv.net_size > 0.0 {
+    // 3. 库存偏斜 + 多空对称持仓老化衰减：
+    // 碎仓（< $12.50）不仅对老化免疫，其基础线性 skew 也必须归零，否则 +$0.05 碎仓产生的 -0.00016 bps 微偏移
+    // 经 `floor()` / `ceil()` 取整后会把买一/卖一硬生生踢退 1 个完整 Tick，导致丧失顶档排位（17:01-18:07 零成交根因之一）！
+    let abs_q = inv_ratio.abs();
+    let aging_scale = (abs_q / i_cfg.soft_cap_ratio.max(0.10)).clamp(0.35, 1.0);
+    let eff_skew_ratio = if !force_flatten && net_notional.abs() < dust_cutoff_usd {
+        0.0
+    } else {
+        inv_ratio
+    };
+    let mut skew_bps = eff_skew_ratio * i_cfg.base_skew_bps_at_full;
+    if net_notional >= dust_cutoff_usd {
         if let Some(since_ns) = inv.long_held_since_ns {
             let held_secs = now_ns.saturating_sub(since_ns) / 1_000_000_000;
             if held_secs > i_cfg.long_aging_start_secs {
                 let extra_mins = (held_secs - i_cfg.long_aging_start_secs) as f64 / 60.0;
                 let aging_skew = (extra_mins * i_cfg.long_aging_skew_bps_per_min)
-                    .min(i_cfg.long_aging_max_extra_skew_bps);
+                    .min(i_cfg.long_aging_max_extra_skew_bps)
+                    * aging_scale;
                 skew_bps += aging_skew;
+            }
+        }
+    } else if net_notional <= -dust_cutoff_usd {
+        if let Some(since_ns) = inv.short_held_since_ns {
+            let held_secs = now_ns.saturating_sub(since_ns) / 1_000_000_000;
+            if held_secs > i_cfg.short_aging_start_secs && i_cfg.short_aging_max_extra_skew_bps > 0.0
+            {
+                let extra_mins = (held_secs - i_cfg.short_aging_start_secs) as f64 / 60.0;
+                let aging_skew = (extra_mins * i_cfg.short_aging_skew_bps_per_min)
+                    .min(i_cfg.short_aging_max_extra_skew_bps)
+                    * aging_scale;
+                skew_bps -= aging_skew;
             }
         }
     }
@@ -261,7 +313,6 @@ pub fn compute_quotes_with_defense(
     };
 
     // 744430：只退加仓侧，从 asym_retreat_start_ratio 线性映射到 soft_cap_ratio。
-    let abs_q = inv_ratio.abs();
     let asym_retreat_bps = if !force_flatten
         && abs_q >= i_cfg.asym_retreat_start_ratio
         && i_cfg.asym_retreat_max_bps > 0.0
@@ -300,6 +351,17 @@ pub fn compute_quotes_with_defense(
     } else {
         defense.lighter_extra_ask_edge_bps.max(0.0)
     };
+    // 本地微结构退避仅加在非减仓侧（空仓双边生效；持多时只退买侧不拖慢卖侧平仓；持空时只退卖侧不拖慢买侧回补）
+    let local_bid = if force_flatten || net_notional <= -dust_cutoff_usd {
+        0.0
+    } else {
+        defense.local_extra_bid_edge_bps.max(0.0)
+    };
+    let local_ask = if force_flatten || net_notional >= dust_cutoff_usd {
+        0.0
+    } else {
+        defense.local_extra_ask_edge_bps.max(0.0)
+    };
 
     // skew_bps > 0 表示净多头，需要下移买价与卖价以加速出清多头
     let total_shift_bps = -skew_bps + basis_offset_bps;
@@ -313,6 +375,7 @@ pub fn compute_quotes_with_defense(
             + asym_bid_retreat
             + basis_bid_retreat
             + lighter_bid
+            + local_bid
     };
     let ask_edge_bps = if force_flatten && ask_reduce_only {
         0.0
@@ -324,6 +387,7 @@ pub fn compute_quotes_with_defense(
             + asym_ask_retreat
             + basis_ask_retreat
             + lighter_ask
+            + local_ask
     };
 
     let raw_bid_l1 = tob.bid_px * (1.0 + (total_shift_bps - bid_edge_bps) / 10_000.0);
@@ -371,10 +435,40 @@ pub fn compute_quotes_with_defense(
         }
     }
 
-    // 5. 计算合法单档数量（保证名义额严格 >= minNotional，且减仓数量永不超过 |net_size|）
+    // 5. 计算合法单档数量（保证名义额严格 >= minNotional，减仓数量永不超过 |net_size|，并支持 ~1 档精确平仓与顺带清尘）
     let target_notional = q_cfg.level_notional_usd.max(rules.min_notional * 1.08);
-    let base_sz_bid = rules.round_size_up(target_notional / bid_l1);
-    let base_sz_ask = rules.round_size_up(target_notional / ask_l1);
+    let mut base_sz_bid = rules.round_size_up(target_notional / bid_l1);
+    let mut base_sz_ask = rules.round_size_up(target_notional / ask_l1);
+
+    if q_cfg.enable_dust_netting {
+        if inv.net_size < 0.0 {
+            let short_abs = inv.net_size.abs();
+            let short_notional_at_bid = short_abs * bid_l1;
+            if short_notional_at_bid >= rules.min_notional * 1.02
+                && short_notional_at_bid <= target_notional * 1.20
+            {
+                let exact = rules.round_size_down(short_abs);
+                if exact * bid_l1 >= rules.min_notional {
+                    base_sz_bid = exact;
+                }
+            } else if short_notional_at_bid > 0.0 && short_notional_at_bid < dust_cutoff_usd {
+                base_sz_bid = rules.round_size_up((target_notional / bid_l1) + short_abs);
+            }
+        } else if inv.net_size > 0.0 {
+            let long_abs = inv.net_size;
+            let long_notional_at_ask = long_abs * ask_l1;
+            if long_notional_at_ask >= rules.min_notional * 1.02
+                && long_notional_at_ask <= target_notional * 1.20
+            {
+                let exact = rules.round_size_down(long_abs);
+                if exact * ask_l1 >= rules.min_notional {
+                    base_sz_ask = exact;
+                }
+            } else if long_notional_at_ask > 0.0 && long_notional_at_ask < dust_cutoff_usd {
+                base_sz_ask = rules.round_size_up((target_notional / ask_l1) + long_abs);
+            }
+        }
+    }
 
     let mut reduce_below_min_notional = false;
 
@@ -426,7 +520,7 @@ pub fn compute_quotes_with_defense(
         q_cfg.levels_per_side
     };
 
-    // 6. 按边独立死区检查
+    // 6. 按边独立死区与同 Tick 排位保护检查
     let bid_action = if !allow_bid || bid_sz <= 0.0 || bid_l1 >= tob.ask_px - 1e-12 {
         next_hyst.last_bid_px = None;
         next_hyst.last_bid_sz = None;
@@ -438,6 +532,9 @@ pub fn compute_quotes_with_defense(
         bid_sz,
         q_cfg.price_hysteresis_bps,
         q_cfg.size_hysteresis_ratio,
+        rules.tick_size,
+        q_cfg.same_px_keep_min_size_ratio,
+        bid_reduce_only,
     ) {
         SideAction::Keep
     } else {
@@ -465,6 +562,9 @@ pub fn compute_quotes_with_defense(
         ask_sz,
         q_cfg.price_hysteresis_bps,
         q_cfg.size_hysteresis_ratio,
+        rules.tick_size,
+        q_cfg.same_px_keep_min_size_ratio,
+        ask_reduce_only,
     ) {
         SideAction::Keep
     } else {
@@ -507,6 +607,7 @@ pub fn compute_quotes_with_defense(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn within_hysteresis(
     prev_px: Option<f64>,
     prev_sz: Option<f64>,
@@ -514,10 +615,23 @@ fn within_hysteresis(
     new_sz: f64,
     px_hyst_bps: f64,
     sz_hyst_ratio: f64,
+    tick_size: f64,
+    same_px_keep_min_size_ratio: f64,
+    reduce_only: bool,
 ) -> bool {
     let (Some(opx), Some(osz)) = (prev_px, prev_sz) else {
         return false;
     };
+    // 同 Tick 排位优先保护：若目标价与真实在场挂单分毫不差（< 0.5 tick），且非超仓裁剪的 reduce_only 单，
+    // 只要在场剩余量仍 >= 目标量的 40%（例如部分成交剩 $45/$60），坚决保留队首位置，不撤重挂排到 $123k 队尾！
+    if !reduce_only
+        && same_px_keep_min_size_ratio > 0.0
+        && (new_px - opx).abs() < tick_size * 0.5
+        && osz >= new_sz * same_px_keep_min_size_ratio
+        && osz <= new_sz * 1.35
+    {
+        return true;
+    }
     let px_diff_bps = ((new_px - opx).abs() / opx) * 10_000.0;
     let sz_diff_ratio = (new_sz - osz).abs() / osz.max(1e-9);
     px_diff_bps < px_hyst_bps && sz_diff_ratio < sz_hyst_ratio
@@ -571,6 +685,9 @@ mod tests {
                 open_hour_defense_enabled: true,
                 open_hour_min_spread_bps: 0.80,
                 open_hour_extra_edge_bps: 0.20,
+                spread_exit_ratio: 0.55,
+                same_px_keep_min_size_ratio: 0.40,
+                enable_dust_netting: true,
             },
             InventoryConfig {
                 hard_cap_usd: 250.0,
@@ -584,6 +701,13 @@ mod tests {
                 long_aging_start_secs: 900,
                 long_aging_skew_bps_per_min: 0.04,
                 long_aging_max_extra_skew_bps: 1.20,
+                short_aging_start_secs: 900,
+                short_aging_skew_bps_per_min: 0.04,
+                short_aging_max_extra_skew_bps: 1.20,
+                post_fill_same_side_cooldown_ms: 1500,
+                post_fill_window_secs: 20,
+                post_fill_step_back_bps: 0.25,
+                post_fill_max_step_back_bps: 0.75,
             },
             MarketRules {
                 tick_size: 0.001,
@@ -1078,5 +1202,134 @@ mod tests {
         assert!(matches!(dec.bid_action, SideAction::CancelSide));
         assert!(matches!(dec.ask_action, SideAction::Replace(_)));
         assert!(l1_px(&dec.ask_action) >= tob.ask_px - 1e-9);
+    }
+
+    #[test]
+    fn spread_exit_hysteresis_and_same_tick_conservation_preserve_resting_queue_priority() {
+        let (mut q_cfg, i_cfg, rules) = test_cfgs();
+        q_cfg.levels_per_side = 1;
+        // 1. 初始点差 0.48 bps >= 0.40 bps -> 挂单入场 (bid=7350.0, sz ≈ 0.008164)
+        let tob_enter = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 5.0,
+            ask_px: 7350.35,
+            ask_sz: 5.0,
+            mid_px: 7350.175,
+            spread_bps: 0.476,
+        };
+        let (d1, mut h1) = compute_quotes(
+            &tob_enter,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+        assert!(matches!(d1.bid_action, SideAction::Replace(_)));
+
+        // 2. 模拟部分成交后买单剩余 $45 (~75% 量 > 40% 阈值，超出常规 15% size_hysteresis)，
+        // 且外部卖一被对手压低 1 tick 使点差微缩至 0.38 bps (< 0.40 但 >= 0.40*0.55=0.22)：
+        // 买单已在场且目标价同为 7350.0 -> 必须 Keep 守住队首排位，绝不撤单触发 oo: 2<->0 震荡！
+        h1.last_bid_sz = Some(0.00610); // ~$44.8 剩余在场
+        let tob_flicker = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 5.0,
+            ask_px: 7350.28,
+            ask_sz: 5.0,
+            mid_px: 7350.14,
+            spread_bps: 0.381,
+        };
+        let def_resting = QuoteDefense {
+            has_resting_bid: true,
+            has_resting_ask: true,
+            ..QuoteDefense::default()
+        };
+        let (d2, _) = compute_quotes_with_defense(
+            &tob_flicker,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &h1,
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &def_resting,
+            0,
+        );
+        assert!(matches!(d2.bid_action, SideAction::Keep), "must preserve resting bid queue priority");
+    }
+
+    #[test]
+    fn dust_is_immune_to_aging_skew_while_real_short_ages_symmetrically() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        let tob = TopOfBook {
+            bid_px: 7250.0,
+            bid_sz: 5.0,
+            ask_px: 7251.0,
+            ask_sz: 5.0,
+            mid_px: 7250.5,
+            spread_bps: 1.38,
+        };
+        let two_hours_ns = 7_200 * 1_000_000_000_u64;
+
+        // 1. +$0.24 正向碎仓挂了 2 小时：严禁触发 +1.20 bps 多头老化偏斜（买价应保持贴顶 7250.0）
+        let dust_long = InventoryState {
+            net_size: 0.24 / 7250.5,
+            long_held_since_ns: Some(1_000),
+            ..Default::default()
+        };
+        let (d_dust, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &dust_long,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            two_hours_ns,
+        );
+        assert!((l1_px(&d_dust.bid_action) - 7250.0).abs() < 1e-6, "dust must not trigger aging skew");
+
+        // 2. -$120 真实空头死扛 45 分钟（复现 12-08 13:28-15:13 HKT 现场）：空头老化必须显著进一步推高卖单退避价！
+        let short_fresh = InventoryState {
+            net_size: -120.0 / 7250.5,
+            short_held_since_ns: Some(two_hours_ns),
+            ..Default::default()
+        };
+        let short_aged = InventoryState {
+            net_size: -120.0 / 7250.5,
+            short_held_since_ns: Some(1_000),
+            ..Default::default()
+        };
+        let (d_fresh, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &short_fresh,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            two_hours_ns,
+        );
+        let (d_aged, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &short_aged,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            two_hours_ns,
+        );
+        assert!(
+            l1_px(&d_aged.ask_action) > l1_px(&d_fresh.ask_action),
+            "aged short must push ask higher to stop adding short risk"
+        );
     }
 }

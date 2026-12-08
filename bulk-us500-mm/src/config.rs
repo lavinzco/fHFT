@@ -107,6 +107,94 @@ fn default_lighter_one_sided_cooldown_ms() -> u64 {
     1000
 }
 
+fn default_spread_exit_ratio() -> f64 {
+    0.55
+}
+
+fn default_same_px_keep_min_size_ratio() -> f64 {
+    0.40
+}
+
+fn default_enable_dust_netting() -> bool {
+    true
+}
+
+fn default_short_aging_start_secs() -> u64 {
+    900
+}
+
+fn default_short_aging_skew_bps_per_min() -> f64 {
+    0.04
+}
+
+fn default_short_aging_max_extra_skew_bps() -> f64 {
+    1.20
+}
+
+fn default_post_fill_same_side_cooldown_ms() -> u64 {
+    1500
+}
+
+fn default_post_fill_window_secs() -> u64 {
+    20
+}
+
+fn default_post_fill_step_back_bps() -> f64 {
+    0.25
+}
+
+fn default_post_fill_max_step_back_bps() -> f64 {
+    0.75
+}
+
+fn default_obi_levels() -> usize {
+    5
+}
+
+fn default_obi_retreat_trigger() -> f64 {
+    0.60
+}
+
+fn default_obi_max_retreat_bps() -> f64 {
+    0.45
+}
+
+fn default_obi_pause_trigger() -> f64 {
+    0.90
+}
+
+fn default_local_vol_widen_start_bps() -> f64 {
+    1.20
+}
+
+fn default_local_vol_widen_max_bps() -> f64 {
+    0.80
+}
+
+fn default_trade_sweep_window_ms() -> u64 {
+    2000
+}
+
+fn default_trade_sweep_pause_notional_usd() -> f64 {
+    20_000.0
+}
+
+fn default_twap_window_secs() -> u64 {
+    60
+}
+
+fn default_twap_min_notional_usd() -> f64 {
+    30_000.0
+}
+
+fn default_twap_imbalance_trigger() -> f64 {
+    0.65
+}
+
+fn default_twap_retreat_bps() -> f64 {
+    0.40
+}
+
 /// 美国 2007+ 夏令时：3 月第 2 个周日 07:00 UTC 起至 11 月第 1 个周日 06:00 UTC 止为 EDT。
 /// 纯 chrono 计算，不依赖 chrono-tz。
 pub fn is_us_eastern_dst(now_utc: DateTime<Utc>) -> bool {
@@ -217,6 +305,17 @@ pub struct QuoteConfig {
     pub open_hour_min_spread_bps: f64,
     #[serde(default = "default_open_hour_extra_edge_bps")]
     pub open_hour_extra_edge_bps: f64,
+    /// 点差门控退出迟滞系数（默认 0.55）：已在场挂单仅在外部点差跌破 `eff_min_spread * spread_exit_ratio` 时才撤单，
+    /// 根治点差在 0.38~0.42 bps 临界闪烁导致的 `oo: 0<->2` 频繁撤挂、丢排位与令牌桶耗尽。
+    #[serde(default = "default_spread_exit_ratio")]
+    pub spread_exit_ratio: f64,
+    /// 同 Tick 队列优先级保护：目标价与当前真实在场活单同价且剩余量 >= `new_sz * ratio`（默认 0.40）时保持不动，
+    /// 绝不为补齐微小残量而撤单排到 $123k+ 深度队尾去接扫单毒流。
+    #[serde(default = "default_same_px_keep_min_size_ratio")]
+    pub same_px_keep_min_size_ratio: f64,
+    /// 自动清尘对齐：持 ~1 档仓位平仓或存在 < $12.5 碎仓时自动微调对侧挂单量使成交后净仓精确归零。
+    #[serde(default = "default_enable_dust_netting")]
+    pub enable_dust_netting: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -238,6 +337,22 @@ pub struct InventoryConfig {
     pub long_aging_start_secs: u64,
     pub long_aging_skew_bps_per_min: f64,
     pub long_aging_max_extra_skew_bps: f64,
+    /// 对称空头持仓老化衰减（修复 12-08 亚欧盘空头死扛 25~106 分钟被慢牛抽血 95.7% 亏损的盲区）
+    #[serde(default = "default_short_aging_start_secs")]
+    pub short_aging_start_secs: u64,
+    #[serde(default = "default_short_aging_skew_bps_per_min")]
+    pub short_aging_skew_bps_per_min: f64,
+    #[serde(default = "default_short_aging_max_extra_skew_bps")]
+    pub short_aging_max_extra_skew_bps: f64,
+    /// 同侧成交后冷却与阶梯退避（阻断 13:27 HKT 连续 4 笔在 7241.292 原地补单喂给吸筹盘）
+    #[serde(default = "default_post_fill_same_side_cooldown_ms")]
+    pub post_fill_same_side_cooldown_ms: u64,
+    #[serde(default = "default_post_fill_window_secs")]
+    pub post_fill_window_secs: u64,
+    #[serde(default = "default_post_fill_step_back_bps")]
+    pub post_fill_step_back_bps: f64,
+    #[serde(default = "default_post_fill_max_step_back_bps")]
+    pub post_fill_max_step_back_bps: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -273,6 +388,32 @@ pub struct RiskConfig {
     pub lighter_slow_cancel_bps: f64,
     #[serde(default = "default_lighter_one_sided_cooldown_ms")]
     pub lighter_one_sided_cooldown_ms: u64,
+    /// BULK 原生盘口前 N 档深度失衡（OBI）与本地 1s 渐进波动退避（解决亚欧盘 Lighter 静默期零防御盲区）
+    #[serde(default = "default_obi_levels")]
+    pub obi_levels: usize,
+    #[serde(default = "default_obi_retreat_trigger")]
+    pub obi_retreat_trigger: f64,
+    #[serde(default = "default_obi_max_retreat_bps")]
+    pub obi_max_retreat_bps: f64,
+    #[serde(default = "default_obi_pause_trigger")]
+    pub obi_pause_trigger: f64,
+    #[serde(default = "default_local_vol_widen_start_bps")]
+    pub local_vol_widen_start_bps: f64,
+    #[serde(default = "default_local_vol_widen_max_bps")]
+    pub local_vol_widen_max_bps: f64,
+    /// 基于盘口报价推断方向的成交流毒性检测（2s 突发大单扫单 708424 + 60s 持续单边 TWAP 巨鲸 242）
+    #[serde(default = "default_trade_sweep_window_ms")]
+    pub trade_sweep_window_ms: u64,
+    #[serde(default = "default_trade_sweep_pause_notional_usd")]
+    pub trade_sweep_pause_notional_usd: f64,
+    #[serde(default = "default_twap_window_secs")]
+    pub twap_window_secs: u64,
+    #[serde(default = "default_twap_min_notional_usd")]
+    pub twap_min_notional_usd: f64,
+    #[serde(default = "default_twap_imbalance_trigger")]
+    pub twap_imbalance_trigger: f64,
+    #[serde(default = "default_twap_retreat_bps")]
+    pub twap_retreat_bps: f64,
     #[serde(default = "default_flatten_timeout_secs")]
     pub flatten_timeout_secs: u64,
     #[serde(default = "default_flatten_log_interval_secs")]

@@ -271,6 +271,177 @@ impl LocalOrderBook {
         }
         ((max_px - min_px) / min_px) * 10_000.0
     }
+
+    /// 计算剔除自有活单后的外部前 `max_levels` 档距离衰减深度失衡（Order Book Imbalance, OBI ∈ [-1, 1]）。
+    /// `OBI > 0` 表示买盘显著厚于卖盘（卖一即将被扫穿，需退/停卖单）；`OBI < 0` 表示卖盘显著厚于买盘（需退/停买单）。
+    pub fn weighted_obi_excluding<I>(&self, max_levels: usize, own_orders: I) -> f64
+    where
+        I: IntoIterator<Item = (bool, f64, f64)>,
+    {
+        if !self.initialized || max_levels == 0 {
+            return 0.0;
+        }
+        let mut own_bids: Vec<(i64, f64)> = Vec::new();
+        let mut own_asks: Vec<(i64, f64)> = Vec::new();
+        for (is_buy, px, sz) in own_orders {
+            if px <= 0.0 || sz <= 0.0 || !px.is_finite() || !sz.is_finite() {
+                continue;
+            }
+            let k = to_px_key(px);
+            let target = if is_buy { &mut own_bids } else { &mut own_asks };
+            if let Some(entry) = target.iter_mut().find(|(ek, _)| *ek == k) {
+                entry.1 += sz;
+            } else {
+                target.push((k, sz));
+            }
+        }
+
+        let mut w_bid = 0.0_f64;
+        let mut lvl_idx = 0usize;
+        for (&k, &sz) in self.bids.iter().rev() {
+            let own = own_bids
+                .iter()
+                .find(|(ek, _)| *ek == k)
+                .map(|(_, s)| *s)
+                .unwrap_or(0.0);
+            let rem = sz - own;
+            if rem > 1e-9 {
+                let w = 1.0 / (1.0 + lvl_idx as f64);
+                w_bid += w * rem * from_px_key(k);
+                lvl_idx += 1;
+                if lvl_idx >= max_levels {
+                    break;
+                }
+            }
+        }
+
+        let mut w_ask = 0.0_f64;
+        let mut ask_idx = 0usize;
+        for (&k, &sz) in self.asks.iter() {
+            let own = own_asks
+                .iter()
+                .find(|(ek, _)| *ek == k)
+                .map(|(_, s)| *s)
+                .unwrap_or(0.0);
+            let rem = sz - own;
+            if rem > 1e-9 {
+                let w = 1.0 / (1.0 + ask_idx as f64);
+                w_ask += w * rem * from_px_key(k);
+                ask_idx += 1;
+                if ask_idx >= max_levels {
+                    break;
+                }
+            }
+        }
+
+        let denom = w_bid + w_ask;
+        if denom <= 1e-6 {
+            0.0
+        } else {
+            ((w_bid - w_ask) / denom).clamp(-1.0, 1.0)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClassifiedTrade {
+    at: Instant,
+    signed_usd: f64,
+    abs_usd: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TradeFlowToxicity {
+    /// 最近短窗口（默认 2s）带符号净主动成交额（正=主动扫卖盘，负=主动砸买盘）
+    pub burst_net_usd: f64,
+    /// 最近长窗口（默认 60s）总成交额
+    pub twap_gross_usd: f64,
+    /// 最近长窗口（默认 60s）单边失衡度 ∈ [-1, 1]（识别持续单边 TWAP 巨鲸 242）
+    pub twap_imbalance: f64,
+}
+
+/// 基于盘口报价规则（Lee-Ready Quote Rule）的公开成交流毒性追踪器（零依赖未证实的 `PublicTrade.side` 布尔值）
+pub struct TradeFlowTracker {
+    burst_window: Duration,
+    twap_window: Duration,
+    trades: VecDeque<ClassifiedTrade>,
+}
+
+impl TradeFlowTracker {
+    pub fn new(burst_window: Duration, twap_window: Duration) -> Self {
+        let eff_twap = twap_window.max(burst_window).max(Duration::from_secs(5));
+        Self {
+            burst_window,
+            twap_window: eff_twap,
+            trades: VecDeque::with_capacity(512),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.trades.clear();
+    }
+
+    /// 用成交发生时刻的本地盘口顶档判定主动成交方向：
+    /// `px >= mid_px` 记为主动买（+），`px < mid_px` 记为主动卖（-）；若恰等于中价则忽略方向贡献。
+    pub fn record_trade(&mut self, now: Instant, px: f64, sz: f64, tob: Option<&TopOfBook>) {
+        if !px.is_finite() || !sz.is_finite() || px <= 0.0 || sz <= 0.0 {
+            return;
+        }
+        let Some(t) = tob else {
+            return;
+        };
+        let abs_usd = px * sz;
+        let sign = if px >= t.ask_px - 1e-6 || px > t.mid_px + 1e-7 {
+            1.0
+        } else if px <= t.bid_px + 1e-6 || px < t.mid_px - 1e-7 {
+            -1.0
+        } else {
+            0.0
+        };
+        self.trades.push_back(ClassifiedTrade {
+            at: now,
+            signed_usd: sign * abs_usd,
+            abs_usd,
+        });
+        self.trim(now);
+    }
+
+    fn trim(&mut self, now: Instant) {
+        let cutoff = now.checked_sub(self.twap_window).unwrap_or(now);
+        while let Some(front) = self.trades.front() {
+            if front.at < cutoff {
+                self.trades.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn evaluate(&mut self, now: Instant) -> TradeFlowToxicity {
+        self.trim(now);
+        let burst_cutoff = now.checked_sub(self.burst_window).unwrap_or(now);
+        let mut burst_net = 0.0_f64;
+        let mut twap_net = 0.0_f64;
+        let mut twap_gross = 0.0_f64;
+
+        for tr in &self.trades {
+            twap_net += tr.signed_usd;
+            twap_gross += tr.abs_usd;
+            if tr.at >= burst_cutoff {
+                burst_net += tr.signed_usd;
+            }
+        }
+        let twap_imbalance = if twap_gross > 1e-6 {
+            (twap_net / twap_gross).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        TradeFlowToxicity {
+            burst_net_usd: burst_net,
+            twap_gross_usd: twap_gross,
+            twap_imbalance,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -403,5 +574,36 @@ mod tests {
         let tob2 = ob.top_of_book().unwrap();
         assert!((tob2.bid_px - 7350.1).abs() < 1e-6);
         assert!((tob2.bid_sz - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weighted_obi_and_quote_inferred_trade_flow_detect_sweep_and_twap_whale() {
+        let mut ob = LocalOrderBook::new();
+        let t0 = Instant::now();
+        // 买盘厚 (10 张 ≈ $73.5k)，卖盘极薄 (0.2 张 ≈ $1.47k) -> OBI 强正 (> 0.90)
+        ob.apply_snapshot(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
+                timestamp: 100,
+                levels: [
+                    vec![RawBookLevel::Arr(7350.0, 10.0)],
+                    vec![RawBookLevel::Arr(7350.5, 0.2)],
+                ],
+            },
+            t0,
+        );
+        let obi = ob.weighted_obi_excluding(5, []);
+        assert!(obi > 0.90, "expected strong positive OBI, got {obi}");
+
+        let tob = ob.top_of_book();
+        let mut tf = TradeFlowTracker::new(Duration::from_secs(2), Duration::from_secs(60));
+        // 30s 前至现在的持续单边买盘 TWAP ($35k) + 最近 1s 内突发 $22k 扫单
+        tf.record_trade(t0, 7350.5, 2.0, tob.as_ref()); // ~$14.7k @ t0
+        let t1 = t0 + Duration::from_secs(25);
+        tf.record_trade(t1, 7350.5, 3.0, tob.as_ref()); // ~$22.05k @ t1
+        let tox = tf.evaluate(t1 + Duration::from_millis(500));
+        assert!(tox.burst_net_usd > 20_000.0);
+        assert!(tox.twap_gross_usd > 35_000.0);
+        assert!((tox.twap_imbalance - 1.0).abs() < 1e-9);
     }
 }

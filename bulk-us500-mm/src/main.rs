@@ -10,7 +10,7 @@ mod telemetry;
 use anyhow::Result;
 use chrono::Utc;
 use clap::Parser;
-use config::{is_us_market_open_hour_utc, AppConfig, Credentials, RefFeedSource};
+use config::{is_us_market_open_hour_utc, AppConfig, Credentials, InventoryConfig, RefFeedSource, RiskConfig};
 use execution::{
     bulk_exec::{redact_pubkey_in_text, summarize_response_redacted, BulkExecutor, LiveOrder},
     signer::BulkSigner,
@@ -21,7 +21,7 @@ use marketdata::{
     lighter_ref::{
         spawn_lighter_ref_task, LighterMomentumGuard, LighterMomentumState, RefBasisGuardTracker,
     },
-    orderbook::{LocalOrderBook, TopOfBook},
+    orderbook::{LocalOrderBook, TopOfBook, TradeFlowTracker},
 };
 use protocol::types::{
     is_l2_delta_snapshot_frame, BookPayload, FullAccountData, PublicTrade, WsCancelAllRejected,
@@ -29,6 +29,7 @@ use protocol::types::{
 };
 use risk::guard::{FlattenLogRecord, RiskGuard, RiskVerdict};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -228,22 +229,189 @@ fn resolve_flatten_exit(
     }
 }
 
+/// 同侧成交后冷却与连续被扫阶梯退避器：
+/// 阻断 12-08 13:27 HKT 在同一价位连续 4 次原地补单喂给对手吸筹盘的行为。
+#[derive(Debug, Default)]
+struct PostFillSideGuard {
+    buy_fills: VecDeque<Instant>,
+    sell_fills: VecDeque<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LocalMicroDefense {
+    pause_bid: bool,
+    pause_ask: bool,
+    extra_bid_edge_bps: f64,
+    extra_ask_edge_bps: f64,
+}
+
+impl PostFillSideGuard {
+    fn clear(&mut self) {
+        self.buy_fills.clear();
+        self.sell_fills.clear();
+    }
+
+    fn record_fill(&mut self, is_buy: bool, now: Instant) {
+        if is_buy {
+            self.buy_fills.push_back(now);
+        } else {
+            self.sell_fills.push_back(now);
+        }
+    }
+
+    fn evaluate(&mut self, now: Instant, i_cfg: &InventoryConfig) -> LocalMicroDefense {
+        let win = Duration::from_secs(i_cfg.post_fill_window_secs.max(1));
+        let cd = Duration::from_millis(i_cfg.post_fill_same_side_cooldown_ms);
+        let cutoff = now.checked_sub(win).unwrap_or(now);
+
+        while let Some(&t) = self.buy_fills.front() {
+            if t < cutoff {
+                self.buy_fills.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(&t) = self.sell_fills.front() {
+            if t < cutoff {
+                self.sell_fills.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let pause_bid = cd > Duration::ZERO
+            && self
+                .buy_fills
+                .back()
+                .map(|t| now.saturating_duration_since(*t) < cd)
+                .unwrap_or(false);
+        let pause_ask = cd > Duration::ZERO
+            && self
+                .sell_fills
+                .back()
+                .map(|t| now.saturating_duration_since(*t) < cd)
+                .unwrap_or(false);
+
+        let step = i_cfg.post_fill_step_back_bps.max(0.0);
+        let cap = i_cfg.post_fill_max_step_back_bps.max(0.0);
+        let extra_bid = ((self.buy_fills.len() as f64) * step).min(cap);
+        let extra_ask = ((self.sell_fills.len() as f64) * step).min(cap);
+
+        LocalMicroDefense {
+            pause_bid,
+            pause_ask,
+            extra_bid_edge_bps: extra_bid,
+            extra_ask_edge_bps: extra_ask,
+        }
+    }
+}
+
+/// 综合评估 BULK 原生盘口前 N 档失衡（OBI）、1s 渐进波动率加宽、Lee-Ready 成交流毒性与同侧成交退避
+fn evaluate_local_microstructure_defense(
+    now: Instant,
+    book: &LocalOrderBook,
+    live_orders: &std::collections::HashMap<String, LiveOrder>,
+    trade_flow: &mut TradeFlowTracker,
+    post_fill: &mut PostFillSideGuard,
+    r_cfg: &RiskConfig,
+    i_cfg: &InventoryConfig,
+) -> LocalMicroDefense {
+    let pf = post_fill.evaluate(now, i_cfg);
+    let tf = trade_flow.evaluate(now);
+
+    // 1. 前 N 档外部盘口失衡 OBI ∈ [-1, 1]
+    let obi = book.weighted_obi_excluding(
+        r_cfg.obi_levels,
+        live_orders
+            .values()
+            .map(|o| (o.is_buy, o.price, o.remaining_abs_sz)),
+    );
+    let mut obi_bid_edge = 0.0;
+    let mut obi_ask_edge = 0.0;
+    let mut obi_pause_bid = false;
+    let mut obi_pause_ask = false;
+    if r_cfg.obi_max_retreat_bps > 0.0 && obi.abs() >= r_cfg.obi_retreat_trigger {
+        let span = (1.0 - r_cfg.obi_retreat_trigger).max(0.05);
+        let prog = ((obi.abs() - r_cfg.obi_retreat_trigger) / span).clamp(0.0, 1.0);
+        let retreat = prog * r_cfg.obi_max_retreat_bps;
+        if obi > 0.0 {
+            obi_ask_edge = retreat;
+            obi_pause_ask = obi >= r_cfg.obi_pause_trigger;
+        } else {
+            obi_bid_edge = retreat;
+            obi_pause_bid = obi <= -r_cfg.obi_pause_trigger;
+        }
+    }
+
+    // 2. 本地 1s 渐进波动率加宽（在 5.0 bps 硬冷却熔断前平滑保护加仓侧）
+    let vol_1s = book.max_jump_bps(now, Duration::from_millis(r_cfg.vol_jump_window_ms));
+    let vol_edge = if r_cfg.local_vol_widen_max_bps > 0.0
+        && vol_1s >= r_cfg.local_vol_widen_start_bps
+    {
+        let span = (r_cfg.vol_jump_halt_bps - r_cfg.local_vol_widen_start_bps).max(0.20);
+        let prog = ((vol_1s - r_cfg.local_vol_widen_start_bps) / span).clamp(0.0, 1.0);
+        prog * r_cfg.local_vol_widen_max_bps
+    } else {
+        0.0
+    };
+
+    // 3. 成交流毒性：2s 大额扫单暂停毒侧（708424）+ 60s 持续单边 TWAP 巨鲸退边（242）
+    let sweep_pause_ask = r_cfg.trade_sweep_pause_notional_usd > 0.0
+        && tf.burst_net_usd >= r_cfg.trade_sweep_pause_notional_usd;
+    let sweep_pause_bid = r_cfg.trade_sweep_pause_notional_usd > 0.0
+        && tf.burst_net_usd <= -r_cfg.trade_sweep_pause_notional_usd;
+    let (twap_bid_edge, twap_ask_edge) = if r_cfg.twap_retreat_bps > 0.0
+        && tf.twap_gross_usd >= r_cfg.twap_min_notional_usd
+        && tf.twap_imbalance.abs() >= r_cfg.twap_imbalance_trigger
+    {
+        if tf.twap_imbalance > 0.0 {
+            (0.0, r_cfg.twap_retreat_bps)
+        } else {
+            (r_cfg.twap_retreat_bps, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    };
+
+    LocalMicroDefense {
+        pause_bid: pf.pause_bid || obi_pause_bid || sweep_pause_bid,
+        pause_ask: pf.pause_ask || obi_pause_ask || sweep_pause_ask,
+        extra_bid_edge_bps: pf.extra_bid_edge_bps + obi_bid_edge + vol_edge + twap_bid_edge,
+        extra_ask_edge_bps: pf.extra_ask_edge_bps + obi_ask_edge + vol_edge + twap_ask_edge,
+    }
+}
+
 /// 对齐死区缓存与交易所真实在场活单：
-/// 若某侧当前已无在场活单（例如刚完全成交、ALO 撞盘被拒、或被交易所撤销），必须清空该侧 `hyst`，
-/// 否则 `within_hysteresis` 会误返回 `SideAction::Keep`，导致该侧长期空挂“罢工”直至市场漂移超过死区。
+/// - 若某侧无活单（已成交/被拒/被撤），立即清空该侧 `hyst`；
+/// - 若单侧恰有 1 笔真实活单，用真实在场价格与剩余数量回写 `hyst`，确保部分成交后的同 Tick 排位保护精确生效。
 fn sync_hysteresis_with_live_orders(
     hyst: &mut HysteresisState,
     live_orders: &std::collections::HashMap<String, LiveOrder>,
 ) {
-    let has_live_bid = live_orders.values().any(|o| o.is_buy);
-    let has_live_ask = live_orders.values().any(|o| !o.is_buy);
-    if !has_live_bid {
-        hyst.last_bid_px = None;
-        hyst.last_bid_sz = None;
+    let mut bid_orders = live_orders.values().filter(|o| o.is_buy);
+    match (bid_orders.next(), bid_orders.next()) {
+        (None, _) => {
+            hyst.last_bid_px = None;
+            hyst.last_bid_sz = None;
+        }
+        (Some(single), None) => {
+            hyst.last_bid_px = Some(single.price);
+            hyst.last_bid_sz = Some(single.remaining_abs_sz);
+        }
+        _ => {}
     }
-    if !has_live_ask {
-        hyst.last_ask_px = None;
-        hyst.last_ask_sz = None;
+
+    let mut ask_orders = live_orders.values().filter(|o| !o.is_buy);
+    match (ask_orders.next(), ask_orders.next()) {
+        (None, _) => {
+            hyst.last_ask_px = None;
+            hyst.last_ask_sz = None;
+        }
+        (Some(single), None) => {
+            hyst.last_ask_px = Some(single.price);
+            hyst.last_ask_sz = Some(single.remaining_abs_sz);
+        }
+        _ => {}
     }
 }
 
@@ -328,6 +496,11 @@ async fn main() -> Result<()> {
     };
 
     let mut book = LocalOrderBook::new();
+    let mut trade_flow = TradeFlowTracker::new(
+        Duration::from_millis(cfg.risk.trade_sweep_window_ms),
+        Duration::from_secs(cfg.risk.twap_window_secs),
+    );
+    let mut post_fill_guard = PostFillSideGuard::default();
     let mut basis_tracker = RefBasisGuardTracker::new(
         cfg.risk.ref_basis_ema_secs,
         Duration::from_secs(cfg.risk.ref_basis_warmup_secs),
@@ -371,6 +544,8 @@ async fn main() -> Result<()> {
     // 断线自动重连 + 对账主循环
     loop {
         book.clear();
+        trade_flow.clear();
+        post_fill_guard.clear();
         hyst = HysteresisState::default();
         in_flatten_mode = false;
         pending_jump_reconcile = false;
@@ -382,6 +557,14 @@ async fn main() -> Result<()> {
             exec.reconcile_open_orders(&acct);
             latest_equity = acct.margin.total_margin;
             sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "pre_connect_rest");
+            ledger.record_account_snapshot(
+                "pre_connect_rest",
+                &cfg.exchange.symbol,
+                &acct.margin,
+                inv.net_size,
+                inv.avg_entry_px,
+                acct.open_orders.len(),
+            );
             last_authoritative_rest_ns = rest_sync_start_ns;
         }
 
@@ -456,7 +639,7 @@ async fn main() -> Result<()> {
                         Some(Ok(Message::Text(txt))) => {
                             book.mark_ws_heartbeat(now);
                             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                handle_ws_message_with_sync_ts(
+                                handle_ws_message_with_micro(
                                     &v,
                                     &cfg.exchange.symbol,
                                     now,
@@ -464,6 +647,8 @@ async fn main() -> Result<()> {
                                     guard.hard_cap_threshold_usd(),
                                     last_authoritative_rest_ns,
                                     &mut book,
+                                    &mut trade_flow,
+                                    &mut post_fill_guard,
                                     &mut exec,
                                     &mut inv,
                                     &mut ledger,
@@ -834,13 +1019,28 @@ async fn main() -> Result<()> {
                     };
                     // 对齐真实在场活单与死区状态：已成交/被拒/已撤空的一侧绝不可误判为 Keep
                     sync_hysteresis_with_live_orders(&mut hyst, &exec.live_orders);
+                    let local_micro = evaluate_local_microstructure_defense(
+                        now,
+                        &book,
+                        &exec.live_orders,
+                        &mut trade_flow,
+                        &mut post_fill_guard,
+                        &cfg.risk,
+                        &cfg.inventory,
+                    );
+                    let has_resting_bid = exec.live_orders.values().any(|o| o.is_buy);
+                    let has_resting_ask = exec.live_orders.values().any(|o| !o.is_buy);
 
                     let defense = QuoteDefense {
                         is_open_hour: is_us_market_open_hour_utc(Utc::now()),
-                        pause_bid: momentum_state.pause_bid,
-                        pause_ask: momentum_state.pause_ask,
+                        pause_bid: momentum_state.pause_bid || local_micro.pause_bid,
+                        pause_ask: momentum_state.pause_ask || local_micro.pause_ask,
+                        has_resting_bid,
+                        has_resting_ask,
                         lighter_extra_bid_edge_bps: momentum_state.extra_bid_edge_bps,
                         lighter_extra_ask_edge_bps: momentum_state.extra_ask_edge_bps,
+                        local_extra_bid_edge_bps: local_micro.extra_bid_edge_bps,
+                        local_extra_ask_edge_bps: local_micro.extra_ask_edge_bps,
                         basis_deadband_bps: cfg.risk.ref_basis_deadband_bps,
                         basis_retreat_trigger_bps: cfg.risk.ref_basis_retreat_trigger_bps,
                         basis_retreat_bps: cfg.risk.ref_basis_retreat_bps,
@@ -972,6 +1172,38 @@ async fn main() -> Result<()> {
     }
 }
 
+/// 更新多空持仓老化起始时间：名义额低于 $12.50 的残渣碎仓视为平仓归零，彻底杜绝 $0.05 碎仓累积老化偏斜
+fn update_inventory_aging_timestamps(
+    inv: &mut InventoryState,
+    prev_sz: f64,
+    new_sz: f64,
+    ref_px: f64,
+) {
+    let px = if ref_px.is_finite() && ref_px > 0.0 {
+        ref_px
+    } else {
+        7000.0
+    };
+    let prev_notional = prev_sz * px;
+    let new_notional = new_sz * px;
+    const DUST_USD: f64 = 12.50;
+
+    if new_notional >= DUST_USD {
+        inv.short_held_since_ns = None;
+        if prev_notional < DUST_USD || inv.long_held_since_ns.is_none() {
+            inv.long_held_since_ns = Some(now_unix_ns());
+        }
+    } else if new_notional <= -DUST_USD {
+        inv.long_held_since_ns = None;
+        if prev_notional > -DUST_USD || inv.short_held_since_ns.is_none() {
+            inv.short_held_since_ns = Some(now_unix_ns());
+        }
+    } else {
+        inv.long_held_since_ns = None;
+        inv.short_held_since_ns = None;
+    }
+}
+
 fn sync_inventory(
     symbol: &str,
     acct: &FullAccountData,
@@ -1002,12 +1234,9 @@ fn sync_inventory(
         }
     }
 
+    let prev_sz = inv.net_size;
     if found_cross && cross_sum.abs() > 1e-12 {
-        if cross_sum > 0.0 && inv.net_size <= 0.0 {
-            inv.long_held_since_ns = Some(now_unix_ns());
-        } else if cross_sum <= 0.0 {
-            inv.long_held_since_ns = None;
-        }
+        update_inventory_aging_timestamps(inv, prev_sz, cross_sum, cross_entry_px);
         inv.net_size = cross_sum;
         inv.avg_entry_px = cross_entry_px;
         inv.snapshot_net_size = Some(cross_sum);
@@ -1015,6 +1244,7 @@ fn sync_inventory(
         inv.net_size = 0.0;
         inv.avg_entry_px = 0.0;
         inv.long_held_since_ns = None;
+        inv.short_held_since_ns = None;
         inv.snapshot_net_size = Some(0.0);
     }
 
@@ -1030,6 +1260,10 @@ fn sync_inventory(
         avg_entry_px = inv.avg_entry_px,
         total_margin = acct.margin.total_margin,
         margin_notional = acct.margin.notional,
+        realized_pnl = acct.margin.realized_pnl,
+        unrealized_pnl = acct.margin.unrealized_pnl,
+        fees = acct.margin.fees,
+        funding = acct.margin.funding,
         has_other_positions = has_other,
         open_orders = acct.open_orders.len(),
         "inventory synced from account snapshot"
@@ -1090,7 +1324,8 @@ fn normalize_ts_to_ns(ts: u64) -> u64 {
     }
 }
 
-fn apply_ws_fill(
+#[allow(clippy::too_many_arguments)]
+fn apply_ws_fill_with_guard(
     fill_val: &Value,
     symbol: &str,
     now: Instant,
@@ -1099,6 +1334,7 @@ fn apply_ws_fill(
     exec: &BulkExecutor,
     inv: &mut InventoryState,
     ledger: &mut DualLedger,
+    mut post_fill_guard: Option<&mut PostFillSideGuard>,
 ) {
     match serde_json::from_value::<WsFill>(fill_val.clone()) {
         Ok(fill) => {
@@ -1116,6 +1352,9 @@ fn apply_ws_fill(
             let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
             let mid_at_quote = exec.quote_mid_for_order(&fill.order_id);
             if ledger.on_fill(&fill, mid, mid_at_quote, now) {
+                if let Some(pfg) = post_fill_guard.as_mut() {
+                    pfg.record_fill(fill.is_buy, now);
+                }
                 let fill_ts_ns = normalize_ts_to_ns(fill.timestamp);
                 if last_authoritative_rest_ns > 0
                     && fill_ts_ns > 0
@@ -1138,11 +1377,22 @@ fn apply_ws_fill(
                 let updated = prev + delta;
                 inv.net_size = if updated.abs() < 1e-12 { 0.0 } else { updated };
                 inv.snapshot_synced = false;
-                if inv.net_size > 0.0 && prev <= 0.0 {
-                    inv.long_held_since_ns = Some(now_unix_ns());
-                } else if inv.net_size <= 0.0 {
-                    inv.long_held_since_ns = None;
-                }
+                update_inventory_aging_timestamps(inv, prev, inv.net_size, fill.price);
+
+                tracing::info!(
+                    trade_id = %fill.trade_id,
+                    order_id = %fill.order_id,
+                    symbol = %fill.symbol,
+                    side = if fill.is_buy { "BUY" } else { "SELL" },
+                    maker = fill.maker,
+                    price = fill.price,
+                    size = fill.size,
+                    notional_usd = fill.price * fill.size.abs(),
+                    mid_at_fill = mid,
+                    mid_at_quote = ?mid_at_quote,
+                    net_size_after = inv.net_size,
+                    "maker fill recorded"
+                );
             }
         }
         Err(e) => {
@@ -1153,6 +1403,30 @@ fn apply_ws_fill(
             );
         }
     }
+}
+
+#[cfg(test)]
+fn apply_ws_fill(
+    fill_val: &Value,
+    symbol: &str,
+    now: Instant,
+    last_authoritative_rest_ns: u64,
+    book: &LocalOrderBook,
+    exec: &BulkExecutor,
+    inv: &mut InventoryState,
+    ledger: &mut DualLedger,
+) {
+    apply_ws_fill_with_guard(
+        fill_val,
+        symbol,
+        now,
+        last_authoritative_rest_ns,
+        book,
+        exec,
+        inv,
+        ledger,
+        None,
+    );
 }
 
 fn apply_ws_position_update(
@@ -1179,11 +1453,7 @@ fn apply_ws_position_update(
                 pos.size.raw()
             };
             let prev = inv.net_size;
-            if new_sz > 0.0 && prev <= 0.0 {
-                inv.long_held_since_ns = Some(now_unix_ns());
-            } else if new_sz <= 0.0 {
-                inv.long_held_since_ns = None;
-            }
+            update_inventory_aging_timestamps(inv, prev, new_sz, pos.price);
             inv.net_size = new_sz;
             inv.avg_entry_px = if new_sz == 0.0 { 0.0 } else { pos.price };
             // positionUpdate 与 marginUpdate 分帧到达（间隔约数十微秒），严禁置 snapshot_synced = true
@@ -1319,6 +1589,7 @@ fn apply_ws_account_snapshot(
     book: &LocalOrderBook,
     exec: &mut BulkExecutor,
     inv: &mut InventoryState,
+    ledger: &mut DualLedger,
     got_account_snapshot: &mut bool,
     pending_jump_reconcile: &mut bool,
     latest_equity: &mut f64,
@@ -1331,6 +1602,14 @@ fn apply_ws_account_snapshot(
             // 只读观测 WS openOrders，绝不 clear 本地 live_orders
             exec.observe_ws_open_orders(&acct);
             sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
+            ledger.record_account_snapshot(
+                "ws_account_snapshot",
+                symbol,
+                &acct.margin,
+                inv.net_size,
+                inv.avg_entry_px,
+                acct.open_orders.len(),
+            );
             *latest_equity = acct.margin.total_margin;
             *got_account_snapshot = true;
 
@@ -1419,6 +1698,45 @@ fn handle_ws_message_with_sync_ts(
     pending_jump_reconcile: &mut bool,
     latest_equity: &mut f64,
 ) {
+    let mut dummy_tf = TradeFlowTracker::new(Duration::from_secs(2), Duration::from_secs(60));
+    let mut dummy_pf = PostFillSideGuard::default();
+    handle_ws_message_with_micro(
+        v,
+        symbol,
+        now,
+        snapshot_jump_limit_usd,
+        hard_cap_threshold_usd,
+        last_authoritative_rest_ns,
+        book,
+        &mut dummy_tf,
+        &mut dummy_pf,
+        exec,
+        inv,
+        ledger,
+        got_account_snapshot,
+        pending_jump_reconcile,
+        latest_equity,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ws_message_with_micro(
+    v: &Value,
+    symbol: &str,
+    now: Instant,
+    snapshot_jump_limit_usd: f64,
+    hard_cap_threshold_usd: f64,
+    last_authoritative_rest_ns: u64,
+    book: &mut LocalOrderBook,
+    trade_flow: &mut TradeFlowTracker,
+    post_fill_guard: &mut PostFillSideGuard,
+    exec: &mut BulkExecutor,
+    inv: &mut InventoryState,
+    ledger: &mut DualLedger,
+    got_account_snapshot: &mut bool,
+    pending_jump_reconcile: &mut bool,
+    latest_equity: &mut f64,
+) {
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
     let data = v.get("data");
 
@@ -1443,10 +1761,12 @@ fn handle_ws_message_with_sync_ts(
             }
         }
         "trades" => {
-            // 原样记录公开 trades.side 供实盘与 fill.is_buy 对齐核验极性
+            // 喂入基于盘口报价规则的成交流毒性追踪器，并原样保留 debug 日志核验极性
+            let tob_snap = book.top_of_book();
             if let Some(arr) = data.and_then(|d| d.get("trades")).and_then(Value::as_array) {
                 for item in arr {
                     if let Ok(tr) = serde_json::from_value::<PublicTrade>(item.clone()) {
+                        trade_flow.record_trade(now, tr.px, tr.sz, tob_snap.as_ref());
                         tracing::debug!(
                             px = tr.px,
                             sz = tr.sz,
@@ -1476,6 +1796,7 @@ fn handle_ws_message_with_sync_ts(
                             book,
                             exec,
                             inv,
+                            ledger,
                             got_account_snapshot,
                             pending_jump_reconcile,
                             latest_equity,
@@ -1487,7 +1808,7 @@ fn handle_ws_message_with_sync_ts(
                     }
                     "fill" => {
                         handled = true;
-                        apply_ws_fill(
+                        apply_ws_fill_with_guard(
                             d,
                             symbol,
                             now,
@@ -1496,6 +1817,7 @@ fn handle_ws_message_with_sync_ts(
                             exec,
                             inv,
                             ledger,
+                            Some(post_fill_guard),
                         );
                     }
                     "positionUpdate" => {
@@ -1537,6 +1859,7 @@ fn handle_ws_message_with_sync_ts(
                         book,
                         exec,
                         inv,
+                        ledger,
                         got_account_snapshot,
                         pending_jump_reconcile,
                         latest_equity,
@@ -1556,7 +1879,7 @@ fn handle_ws_message_with_sync_ts(
 
                 if let Some(fill_val) = d.get("fill") {
                     handled = true;
-                    apply_ws_fill(
+                    apply_ws_fill_with_guard(
                         fill_val,
                         symbol,
                         now,
@@ -1565,12 +1888,13 @@ fn handle_ws_message_with_sync_ts(
                         exec,
                         inv,
                         ledger,
+                        Some(post_fill_guard),
                     );
                 }
                 if let Some(arr) = d.get("fills").and_then(Value::as_array) {
                     handled = true;
                     for item in arr {
-                        apply_ws_fill(
+                        apply_ws_fill_with_guard(
                             item,
                             symbol,
                             now,
@@ -1579,6 +1903,7 @@ fn handle_ws_message_with_sync_ts(
                             exec,
                             inv,
                             ledger,
+                            Some(post_fill_guard),
                         );
                     }
                 }
@@ -1657,6 +1982,18 @@ mod tests {
             lighter_slow_retreat_edge_bps: 1.0,
             lighter_slow_cancel_bps: 3.0,
             lighter_one_sided_cooldown_ms: 1000,
+            obi_levels: 5,
+            obi_retreat_trigger: 0.60,
+            obi_max_retreat_bps: 0.45,
+            obi_pause_trigger: 0.90,
+            local_vol_widen_start_bps: 1.20,
+            local_vol_widen_max_bps: 0.80,
+            trade_sweep_window_ms: 2000,
+            trade_sweep_pause_notional_usd: 20_000.0,
+            twap_window_secs: 60,
+            twap_min_notional_usd: 30_000.0,
+            twap_imbalance_trigger: 0.65,
+            twap_retreat_bps: 0.40,
             flatten_timeout_secs: 120,
             flatten_log_interval_secs: 30,
             max_plausible_notional_to_equity_ratio: 5.0,
@@ -1678,6 +2015,13 @@ mod tests {
             long_aging_start_secs: 900,
             long_aging_skew_bps_per_min: 0.04,
             long_aging_max_extra_skew_bps: 1.20,
+            short_aging_start_secs: 900,
+            short_aging_skew_bps_per_min: 0.04,
+            short_aging_max_extra_skew_bps: 1.20,
+            post_fill_same_side_cooldown_ms: 1500,
+            post_fill_window_secs: 20,
+            post_fill_step_back_bps: 0.25,
+            post_fill_max_step_back_bps: 0.75,
         };
         let creds = Credentials {
             account_pubkey: "TestAccountPubkey".into(),
@@ -2250,5 +2594,31 @@ mod tests {
         );
         assert!((inv.net_size - 0.016).abs() < 1e-12);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn post_fill_guard_blocks_instant_reload_and_steps_back_consecutive_sweeps() {
+        let raw = include_str!("../config.example.toml");
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        let mut pfg = PostFillSideGuard::default();
+        let t0 = Instant::now();
+
+        // 模拟 13:27:41 HKT 卖单被吃：1500ms 内卖侧必须暂停补新仓，且 20s 窗内阶梯外退 +0.25 bps
+        pfg.record_fill(false, t0);
+        let d_immediate = pfg.evaluate(t0 + Duration::from_millis(250), &cfg.inventory);
+        assert!(d_immediate.pause_ask);
+        assert!(!d_immediate.pause_bid);
+        assert!((d_immediate.extra_ask_edge_bps - 0.25).abs() < 1e-9);
+
+        // 6s 后再被扫第 2 笔：冷却期过后仍叠加 +0.50 bps 外退，拒绝原地 7241.292 无限喂单
+        let t1 = t0 + Duration::from_secs(6);
+        pfg.record_fill(false, t1);
+        let d_after_cd = pfg.evaluate(t1 + Duration::from_millis(1600), &cfg.inventory);
+        assert!(!d_after_cd.pause_ask);
+        assert!((d_after_cd.extra_ask_edge_bps - 0.50).abs() < 1e-9);
+
+        // 25s 后窗口过期清零
+        let d_expired = pfg.evaluate(t1 + Duration::from_secs(25), &cfg.inventory);
+        assert_eq!(d_expired.extra_ask_edge_bps, 0.0);
     }
 }
