@@ -40,7 +40,7 @@ fn default_open_hour_defense_enabled() -> bool {
 }
 
 fn default_open_hour_min_spread_bps() -> f64 {
-    0.38
+    0.35
 }
 
 fn default_open_hour_extra_edge_bps() -> f64 {
@@ -48,7 +48,7 @@ fn default_open_hour_extra_edge_bps() -> f64 {
 }
 
 fn default_asym_retreat_start_ratio() -> f64 {
-    0.20
+    0.35
 }
 
 fn default_asym_retreat_min_bps() -> f64 {
@@ -108,7 +108,7 @@ fn default_lighter_one_sided_cooldown_ms() -> u64 {
 }
 
 fn default_spread_exit_ratio() -> f64 {
-    0.55
+    0.50
 }
 
 fn default_same_px_keep_min_size_ratio() -> f64 {
@@ -124,7 +124,7 @@ fn default_allow_reduce_1tick_improve() -> bool {
 }
 
 fn default_reduce_improve_min_spread_bps() -> f64 {
-    0.38
+    0.20
 }
 
 fn default_short_aging_start_secs() -> u64 {
@@ -140,7 +140,7 @@ fn default_short_aging_max_extra_skew_bps() -> f64 {
 }
 
 fn default_post_fill_same_side_cooldown_ms() -> u64 {
-    1200
+    900
 }
 
 fn default_post_fill_window_secs() -> u64 {
@@ -160,15 +160,15 @@ fn default_obi_levels() -> usize {
 }
 
 fn default_obi_retreat_trigger() -> f64 {
-    0.60
+    0.75
 }
 
 fn default_obi_max_retreat_bps() -> f64 {
-    0.45
+    0.40
 }
 
 fn default_obi_pause_trigger() -> f64 {
-    0.90
+    0.92
 }
 
 fn default_local_vol_widen_start_bps() -> f64 {
@@ -539,18 +539,22 @@ mod tests {
         assert_eq!(cfg.exchange.effective_ref_feed(), RefFeedSource::Lighter);
         assert_eq!(cfg.exchange.lighter_ref_symbol, "US500");
         assert!(!cfg.quote.allow_improve_bbo_in_normal);
-        assert!((cfg.inventory.hard_cap_usd - 250.0).abs() < 1e-9);
+        assert!((cfg.quote.level_notional_usd - 140.0).abs() < 1e-9);
+        assert!((cfg.quote.price_hysteresis_bps - 0.08).abs() < 1e-9);
+        assert!((cfg.inventory.hard_cap_usd - 450.0).abs() < 1e-9);
         assert!((cfg.inventory.hard_cap_buffer_ratio - 1.15).abs() < 1e-9);
         assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);
-        assert!((cfg.quote.min_spread_bps - 0.22).abs() < 1e-9);
+        assert!((cfg.quote.min_spread_bps - 0.12).abs() < 1e-9);
+        assert!((cfg.quote.spread_exit_ratio - 0.50).abs() < 1e-9);
         assert!(cfg.quote.open_hour_defense_enabled);
-        assert!((cfg.quote.open_hour_min_spread_bps - 0.38).abs() < 1e-9);
+        assert!((cfg.quote.open_hour_min_spread_bps - 0.35).abs() < 1e-9);
         assert!((cfg.quote.open_hour_extra_edge_bps - 0.0).abs() < 1e-9);
         assert!(cfg.quote.allow_reduce_1tick_improve);
-        assert!((cfg.quote.reduce_improve_min_spread_bps - 0.38).abs() < 1e-9);
-        assert!((cfg.inventory.asym_retreat_start_ratio - 0.20).abs() < 1e-9);
+        assert!((cfg.quote.reduce_improve_min_spread_bps - 0.20).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_start_ratio - 0.35).abs() < 1e-9);
         assert!((cfg.inventory.asym_retreat_min_bps - 0.20).abs() < 1e-9);
         assert!((cfg.inventory.asym_retreat_max_bps - 0.60).abs() < 1e-9);
+        assert!((cfg.risk.quote_burst - 14.0).abs() < 1e-9);
         assert!((cfg.risk.ref_basis_ema_secs - 120.0).abs() < 1e-9);
         assert_eq!(cfg.risk.ref_basis_warmup_secs, 60);
         assert!((cfg.risk.ref_basis_deadband_bps - 0.6).abs() < 1e-9);
@@ -635,10 +639,10 @@ est_maker_rebate_bps = 0.5
         assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);
         assert!(!cfg.quote.allow_improve_bbo_in_normal);
         assert!(cfg.quote.open_hour_defense_enabled);
-        assert!((cfg.quote.open_hour_min_spread_bps - 0.38).abs() < 1e-9);
+        assert!((cfg.quote.open_hour_min_spread_bps - 0.35).abs() < 1e-9);
         assert!((cfg.quote.open_hour_extra_edge_bps - 0.0).abs() < 1e-9);
         assert!(cfg.quote.allow_reduce_1tick_improve);
-        assert!((cfg.inventory.asym_retreat_start_ratio - 0.20).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_start_ratio - 0.35).abs() < 1e-9);
         assert!((cfg.risk.ref_basis_ema_secs - 60.0).abs() < 1e-9);
         assert_eq!(cfg.risk.ref_basis_warmup_secs, 60);
         assert!((cfg.risk.ref_basis_retreat_bps - 0.8).abs() < 1e-9);

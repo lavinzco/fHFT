@@ -13,18 +13,18 @@ hl_ws_url = "wss://api.hyperliquid.xyz/ws"
 hl_ref_coin = "xyz:SP500"
 
 [quote]
-# BULK 盘口点差低于此阈值时暂停新建仓报价（BULK 实测中位数点差 0.25 bps，设 0.22 bps 覆盖常态盘口稳拿 -0.5 bps 返佣）
-min_spread_bps = 0.22
+# BULK 盘口点差低于此阈值时暂停新建仓报价（常态 0.12 bps 准入 / 0.06 bps 退出，最大化 L1 队首驻留时长冲刺返佣交易量）
+min_spread_bps = 0.12
 # 每侧挂单档位数（沙盒建议 1 或 2）
 levels_per_side = 1
-# 单档名义额（略高于 minNotional=$50 防精度截断拒单）
-level_notional_usd = 60.0
+# 单档名义额（适配 ~$500 账户资金池：单笔 $140 = 旧版 2.33x，首笔 q=0.31 < 0.35 双边零退边贴顶，2 笔内不触 $315 软上限）
+level_notional_usd = 140.0
 # 第二档相对第一档的额外偏移（bps）
 level_step_bps = 0.35
 # 相对盘口顶档的内缩/外退偏移（bps，0.0 = 挂在 BBO 顶档）
 base_edge_offset_bps = 0.0
-# 价格死区（bps）：新目标价与当前活单价差小于此值时不改单，保护 5 actions/s 限频
-price_hysteresis_bps = 0.15
+# 价格死区（bps）：0.08 bps (~58 ticks / ~$0.058) 兼顾紧贴真实 L1 跟盘与 <= 3.0 actions/s 令牌预算，远大于 1-tick 插队幅度杜绝螺旋
+price_hysteresis_bps = 0.08
 # 数量死区比例（15% 以内不重挂）
 size_hysteresis_ratio = 0.15
 # 沙盒默认严格 ALO（撞盘即拒）；开启 ALO_SLIDE 时强制以回报价回写本地状态
@@ -33,44 +33,44 @@ allow_alo_slide = false
 allow_improve_bbo_in_normal = false
 # 慢基差公允价偏移权重（0.0 = 纯作熔断不偏移，初期建议 0.0~0.25）
 ref_basis_skew_weight = 0.0
-# 美东开盘首小时（09:30-10:30 ET，自动 EST/EDT）防毒：温和抬高入门点差至 0.38 bps，保持 0.0 extra_edge 贴 L1 抢队首
+# 美东开盘首小时（09:30-10:30 ET，自动 EST/EDT）防毒：维持 0.35 bps 防毒点差门槛，保持 0.0 extra_edge 贴 L1 抢队首
 open_hour_defense_enabled = true
-open_hour_min_spread_bps = 0.38
+open_hour_min_spread_bps = 0.35
 open_hour_extra_edge_bps = 0.0
-# 点差门控退出迟滞比例（已在场活单仅在点差跌破 min_spread * 0.55 时撤出，根治临界闪烁耗尽令牌桶与丢排位）
-spread_exit_ratio = 0.55
+# 点差门控退出迟滞比例（已在场活单仅在点差跌破 min_spread * 0.50 = 0.06 bps 时撤出，死守 $120k+ L1 队首排位）
+spread_exit_ratio = 0.50
 # 同 Tick 队列优先级保护：目标价不变且在场剩余量 >= 40% 时绝不撤重挂排到队尾
 same_px_keep_min_size_ratio = 0.40
-# 自动清尘净额对齐（消除 ~$0.05 残渣碎仓污染老化计时器）
+# 全区间碎仓两步必归零（消除 <$50 不可平碎仓跨零死循环与伪老化假死）
 enable_dust_netting = true
-# 宽点差 (>= 0.38 bps) 且持整档仓位 (>= $52.5) 时，仅允许减仓侧向内贴 1 Tick 抢队首加速平仓周转（受 0.15 bps 死区锁定永不追价螺旋）
+# 点差 >= 0.20 bps 且持整档仓位 (>= $52.5) 时，允许减仓侧向内贴 1 Tick 抢队首加速双边周转（受 0.05 bps 死区锁定永不追价螺旋）
 allow_reduce_1tick_improve = true
-reduce_improve_min_spread_bps = 0.38
+reduce_improve_min_spread_bps = 0.20
 
 [inventory]
-# 单币最大净库存硬上限（USD，约 0.6x~0.8x 沙盒本金）
-hard_cap_usd = 250.0
-# 硬上限触发缓冲系数（保持 1.15 -> 触发线约 287.5 USD）
+# 单币最大净库存硬上限（USD，适配 ~$500 资金池设为 $450，强平缓冲线 $517.5，即使 $287 过渡期也安全符合 <5x 权益校验）
+hard_cap_usd = 450.0
+# 硬上限触发缓冲系数（保持 1.15 -> 触发线约 517.5 USD）
 hard_cap_buffer_ratio = 1.15
-# 软上限比例（超过 70% 即暂停加仓侧，只挂减仓侧）
+# 软上限比例（超过 70% = $315 即暂停加仓侧，允许稳接 2 笔 $140 整单）
 soft_cap_ratio = 0.70
 # 基础库存偏斜系数（满仓时移动 reservation price 的 bps）
 base_skew_bps_at_full = 0.80
 # 硬上限强制减仓模式下额外主动偏斜（bps，仍严格 ALO post-only，绝不撞盘吃单）
 flatten_extra_skew_bps = 0.30
-# 744430 非对称库存退避：|q| 从 start_ratio 线性加宽到 soft_cap，只退加仓侧
-asym_retreat_start_ratio = 0.20
+# 744430 非对称库存退避：推迟至 0.35 ($157.5) 启动，确保首笔 $140 持仓期间加仓侧 0 退边紧贴 L1 持续接单
+asym_retreat_start_ratio = 0.35
 asym_retreat_min_bps = 0.20
 asym_retreat_max_bps = 0.60
-# 多头/空头对称持仓老化阈值（秒）：超时未平则加速出清防止单边慢趋势抽血
+# 多头/空头对称持仓老化阈值（秒）：仅对 >= minNotional ($50) 可平整仓生效，超时未平加速出清
 long_aging_start_secs = 900
 long_aging_skew_bps_per_min = 0.04
 long_aging_max_extra_skew_bps = 1.20
 short_aging_start_secs = 900
 short_aging_skew_bps_per_min = 0.04
 short_aging_max_extra_skew_bps = 1.20
-# 同侧成交后冷却（ms）与连续同向被扫阶梯外退（双边交替成交自动清零连击，不拖慢正常双边周转）
-post_fill_same_side_cooldown_ms = 1200
+# 同侧成交后冷却（900ms 快速回补 L1）与连续同向被扫阶梯外退（双边交替成交自动清零连击）
+post_fill_same_side_cooldown_ms = 900
 post_fill_window_secs = 20
 post_fill_step_back_bps = 0.25
 post_fill_max_step_back_bps = 0.75
@@ -100,11 +100,11 @@ lighter_slow_retreat_bps = 2.0
 lighter_slow_retreat_edge_bps = 1.0
 lighter_slow_cancel_bps = 3.0
 lighter_one_sided_cooldown_ms = 1000
-# BULK 原生前 5 档盘口深度失衡（OBI）与 1s 渐进波动率加宽（在 5.0 bps 硬冷却前平滑保护加仓侧）
+# BULK 原生前 5 档盘口深度失衡（OBI）与 1s 渐进波动率加宽（放宽至 0.75 避免轻度失衡频繁踢出 L1 顶档）
 obi_levels = 5
-obi_retreat_trigger = 0.60
-obi_max_retreat_bps = 0.45
-obi_pause_trigger = 0.90
+obi_retreat_trigger = 0.75
+obi_max_retreat_bps = 0.40
+obi_pause_trigger = 0.92
 local_vol_widen_start_bps = 1.20
 local_vol_widen_max_bps = 0.80
 # 盘口推断成交流毒性（2s 大额扫单 708424 + 60s 持续单边 TWAP 巨鲸 242）
@@ -122,9 +122,9 @@ flatten_log_interval_secs = 30
 max_plausible_notional_to_equity_ratio = 5.0
 # 开仓挂单数硬上限（可选；省略时默认按 2 * levels_per_side + 2 推导，当前 levels_per_side=1 时为 4）
 # max_open_orders = 4
-# 双轨令牌桶（总写预算严格 <= 4.0 actions/s，预留 1.0/s 专供风控撤单）
+# 双轨令牌桶（总写预算严格 <= 4.0 actions/s，扩容 quote_burst=14.0 允许开盘突发连续双边改单零卡壳）
 quote_actions_per_sec = 3.0
-quote_burst = 10.0
+quote_burst = 14.0
 cancel_reserve_actions_per_sec = 1.0
 cancel_reserve_burst = 16.0
 

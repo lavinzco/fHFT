@@ -237,6 +237,58 @@ struct PostFillSideGuard {
     sell_fills: VecDeque<Instant>,
 }
 
+#[derive(Debug, Default)]
+struct QuotePresenceStats {
+    ticks_total: u64,
+    two_sided_ticks: u64,
+    one_sided_ticks: u64,
+    zero_order_ticks: u64,
+    spread_gated_ticks: u64,
+    toxicity_paused_ticks: u64,
+    cooldown_ticks: u64,
+    unsynced_ticks: u64,
+    throttled_ticks: u64,
+}
+
+impl QuotePresenceStats {
+    fn observe_resting(&mut self, live_orders: &std::collections::HashMap<String, LiveOrder>) {
+        self.ticks_total += 1;
+        let has_bid = live_orders.values().any(|o| o.is_buy);
+        let has_ask = live_orders.values().any(|o| !o.is_buy);
+        match (has_bid, has_ask) {
+            (true, true) => self.two_sided_ticks += 1,
+            (true, false) | (false, true) => self.one_sided_ticks += 1,
+            (false, false) => self.zero_order_ticks += 1,
+        }
+    }
+
+    fn flush_and_reset(&mut self, symbol: &str, net_size: f64, mid_px: f64, spread_bps: f64, live_orders: usize) {
+        if self.ticks_total == 0 {
+            return;
+        }
+        let two_sided_pct = (self.two_sided_ticks as f64 * 100.0) / (self.ticks_total as f64);
+        tracing::info!(
+            symbol,
+            ticks_total = self.ticks_total,
+            two_sided_ticks = self.two_sided_ticks,
+            two_sided_pct = format!("{two_sided_pct:.1}"),
+            one_sided_ticks = self.one_sided_ticks,
+            zero_order_ticks = self.zero_order_ticks,
+            spread_gated_ticks = self.spread_gated_ticks,
+            toxicity_paused_ticks = self.toxicity_paused_ticks,
+            cooldown_ticks = self.cooldown_ticks,
+            unsynced_ticks = self.unsynced_ticks,
+            throttled_ticks = self.throttled_ticks,
+            live_orders_now = live_orders,
+            net_size,
+            notional_usd = (net_size * mid_px).abs(),
+            spread_bps,
+            "quote presence 60s summary"
+        );
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct LocalMicroDefense {
     pause_bid: bool,
@@ -533,10 +585,12 @@ async fn main() -> Result<()> {
     )?;
     let mut inv = InventoryState::default();
     let mut ref_basis = RefBasisState::default();
-    let mut hyst = HysteresisState::default();
-    let mut in_flatten_mode = false;
-    let mut pending_jump_reconcile = false;
+    let mut hyst: HysteresisState;
+    let mut in_flatten_mode: bool;
+    let mut pending_jump_reconcile: bool;
     let mut last_rest_reconcile_attempt: Option<Instant> = None;
+    let mut presence_stats = QuotePresenceStats::default();
+    let mut last_presence_log = Instant::now();
 
     // 基准保证金快照，用于计算纯交易小时/日盈亏
     let (init_acct, _) = exec.fetch_full_account().await?;
@@ -976,6 +1030,8 @@ async fn main() -> Result<()> {
                             return Ok(());
                         }
                         RiskVerdict::CancelAllCooldown(reason) => {
+                            presence_stats.cooldown_ticks += 1;
+                            presence_stats.observe_resting(&exec.live_orders);
                             if !exec.live_orders.is_empty() || exec.observed_exchange_open_orders() > 0 {
                                 let _ = exec.cancel_all_rest(reason).await;
                                 hyst = HysteresisState::default();
@@ -1013,6 +1069,8 @@ async fn main() -> Result<()> {
 
                     // 最终防线：未同步或超挂单上限时禁止继续报价
                     if !exec.can_submit_new_quotes() {
+                        presence_stats.unsynced_ticks += 1;
+                        presence_stats.observe_resting(&exec.live_orders);
                         continue;
                     }
 
@@ -1108,6 +1166,12 @@ async fn main() -> Result<()> {
                         }
                     }
 
+                    if decision.reason == "spread_gate_reduce_only" {
+                        presence_stats.spread_gated_ticks += 1;
+                    } else if decision.reason == "lighter_momentum_one_sided" {
+                        presence_stats.toxicity_paused_ticks += 1;
+                    }
+
                     if !cancel_oids.is_empty() || !new_quotes.is_empty() {
                         match exec
                             .execute_batch_quote_with_mid(
@@ -1125,11 +1189,24 @@ async fn main() -> Result<()> {
                             }
                             Ok(None) => {
                                 // 令牌桶限流跳过时严禁提前覆写 hyst，确保下一 tick 立即重试！
+                                presence_stats.throttled_ticks += 1;
                             }
                             Err(e) => tracing::error!(error = %e, "execute_batch_quote failed"),
                         }
                     } else {
                         hyst = next_hyst;
+                    }
+
+                    presence_stats.observe_resting(&exec.live_orders);
+                    if last_presence_log.elapsed() >= Duration::from_secs(60) {
+                        presence_stats.flush_and_reset(
+                            &cfg.exchange.symbol,
+                            inv.net_size,
+                            tob.mid_px,
+                            tob.spread_bps,
+                            exec.live_orders.len(),
+                        );
+                        last_presence_log = now;
                     }
                 }
                 sample_opt = wait_lighter_ref_change(&mut ref_rx, lighter_toxicity_cancel) => {

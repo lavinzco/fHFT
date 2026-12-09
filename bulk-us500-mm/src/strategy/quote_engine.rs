@@ -262,8 +262,11 @@ pub fn compute_quotes_with_defense(
     }
 
     // 3. 库存偏斜 + 多空对称持仓老化衰减：
-    // 碎仓（< $12.50）不仅对老化免疫，其基础线性 skew 也必须归零，否则 +$0.05 碎仓产生的 -0.00016 bps 微偏移
-    // 经 `floor()` / `ceil()` 取整后会把买一/卖一硬生生踢退 1 个完整 Tick，导致丧失顶档排位（17:01-18:07 零成交根因之一）！
+    // - 微尘（< $12.50）：基础线性 skew 与老化全部归零，防止 +$0.05 微偏移经 floor/ceil 踢退 1 Tick。
+    // - 不可直平碎仓（< minNotional = $50.0，如 12-09 凌晨卡死 5 小时的 +$15.4 / +$37.9 残仓）：
+    //   物理上无法直接挂单平掉，必须 100% 豁免 15 分钟 `aging_skew`（否则保底 0.35 * 1.20 = 0.42 bps = $3.40
+    //   会把接单侧踢到盘口下方 3400 ticks 导致长达数小时单边假死），交由下方两步净额归零机制快速消化！
+    let aging_cutoff_usd = rules.min_notional.max(dust_cutoff_usd);
     let abs_q = inv_ratio.abs();
     let aging_scale = (abs_q / i_cfg.soft_cap_ratio.max(0.10)).clamp(0.35, 1.0);
     let eff_skew_ratio = if !force_flatten && net_notional.abs() < dust_cutoff_usd {
@@ -272,7 +275,7 @@ pub fn compute_quotes_with_defense(
         inv_ratio
     };
     let mut skew_bps = eff_skew_ratio * i_cfg.base_skew_bps_at_full;
-    if net_notional >= dust_cutoff_usd {
+    if net_notional >= aging_cutoff_usd {
         if let Some(since_ns) = inv.long_held_since_ns {
             let held_secs = now_ns.saturating_sub(since_ns) / 1_000_000_000;
             if held_secs > i_cfg.long_aging_start_secs {
@@ -283,7 +286,7 @@ pub fn compute_quotes_with_defense(
                 skew_bps += aging_skew;
             }
         }
-    } else if net_notional <= -dust_cutoff_usd {
+    } else if net_notional <= -aging_cutoff_usd {
         if let Some(since_ns) = inv.short_held_since_ns {
             let held_secs = now_ns.saturating_sub(since_ns) / 1_000_000_000;
             if held_secs > i_cfg.short_aging_start_secs && i_cfg.short_aging_max_extra_skew_bps > 0.0
@@ -453,8 +456,15 @@ pub fn compute_quotes_with_defense(
         }
     }
 
-    // 5. 计算合法单档数量（保证名义额严格 >= minNotional，减仓数量永不超过 |net_size|，并支持 ~1 档精确平仓与顺带清尘）
+    // 5. 计算合法单档数量（保证名义额严格 >= minNotional，减仓数量永不超过 |net_size|，并实现全区间碎仓两步必归零）：
+    // - 当 |net_notional| ∈ [1.02 * minNotional, 1.70 * target_notional]（如 $51..$238 或旧版 $51..$102，覆盖 1 整手 + 碎仓）：
+    //   减仓侧直接挂精确 `|net_size|`，一笔成交 100% 归零（终结 +$97.88 卖 $60 剩 +$37.88 的无限残留）；
+    // - 当 |net_notional| ∈ (0, 1.02 * minNotional)（消除旧版 [$12.5, $51) 跨零乒乓盲区）：
+    //   减仓侧挂 `target_notional + |net_size|`，一笔先翻成精确 1 标准整手（-target_notional / +target_notional），
+    //   紧接着下一笔落在上方精确归零区间（且自动激活 1-tick 抢队）一步清回 `0.00000000`！
     let target_notional = q_cfg.level_notional_usd.max(rules.min_notional * 1.08);
+    let exact_close_min_usd = rules.min_notional * 1.02;
+    let exact_close_max_usd = target_notional * 1.70;
     let mut base_sz_bid = rules.round_size_up(target_notional / bid_l1);
     let mut base_sz_ask = rules.round_size_up(target_notional / ask_l1);
 
@@ -462,27 +472,27 @@ pub fn compute_quotes_with_defense(
         if inv.net_size < 0.0 {
             let short_abs = inv.net_size.abs();
             let short_notional_at_bid = short_abs * bid_l1;
-            if short_notional_at_bid >= rules.min_notional * 1.02
-                && short_notional_at_bid <= target_notional * 1.20
+            if short_notional_at_bid >= exact_close_min_usd
+                && short_notional_at_bid <= exact_close_max_usd
             {
                 let exact = rules.round_size_down(short_abs);
                 if exact * bid_l1 >= rules.min_notional {
                     base_sz_bid = exact;
                 }
-            } else if short_notional_at_bid > 0.0 && short_notional_at_bid < dust_cutoff_usd {
+            } else if short_notional_at_bid > 0.0 && short_notional_at_bid < exact_close_min_usd {
                 base_sz_bid = rules.round_size_up((target_notional / bid_l1) + short_abs);
             }
         } else if inv.net_size > 0.0 {
             let long_abs = inv.net_size;
             let long_notional_at_ask = long_abs * ask_l1;
-            if long_notional_at_ask >= rules.min_notional * 1.02
-                && long_notional_at_ask <= target_notional * 1.20
+            if long_notional_at_ask >= exact_close_min_usd
+                && long_notional_at_ask <= exact_close_max_usd
             {
                 let exact = rules.round_size_down(long_abs);
                 if exact * ask_l1 >= rules.min_notional {
                     base_sz_ask = exact;
                 }
-            } else if long_notional_at_ask > 0.0 && long_notional_at_ask < dust_cutoff_usd {
+            } else if long_notional_at_ask > 0.0 && long_notional_at_ask < exact_close_min_usd {
                 base_sz_ask = rules.round_size_up((target_notional / ask_l1) + long_abs);
             }
         }
@@ -538,22 +548,37 @@ pub fn compute_quotes_with_defense(
         q_cfg.levels_per_side
     };
 
-    // 6. 按边独立死区与同 Tick 排位保护检查
+    // 6. 按边独立死区、同 Tick 排位保护与外部流动性撤空防裸露检查：
+    // 若外部支撑撤退导致我方旧活单孤立裸露在合法上限内侧 > 0.065 bps（约 $0.047 / 47 ticks），立即豁免死区向外撤回（绝不向内追价），
+    // 根治开盘外部买一闪撤后我方旧买单停留在原地被趋势单在 SC=0.0007 bps 处贴脸白吃的亏损！
+    let bid_naked_exposed = !force_flatten
+        && hyst
+            .last_bid_px
+            .map(|opx| opx > bid_upper_bound + (opx * 6.5e-6).max(rules.tick_size * 45.0))
+            .unwrap_or(false);
+    let ask_naked_exposed = !force_flatten
+        && hyst
+            .last_ask_px
+            .map(|opx| opx < ask_lower_bound - (opx * 6.5e-6).max(rules.tick_size * 45.0))
+            .unwrap_or(false);
+
     let bid_action = if !allow_bid || bid_sz <= 0.0 || bid_l1 >= tob.ask_px - 1e-12 {
         next_hyst.last_bid_px = None;
         next_hyst.last_bid_sz = None;
         SideAction::CancelSide
-    } else if within_hysteresis(
-        hyst.last_bid_px,
-        hyst.last_bid_sz,
-        bid_l1,
-        bid_sz,
-        q_cfg.price_hysteresis_bps,
-        q_cfg.size_hysteresis_ratio,
-        rules.tick_size,
-        q_cfg.same_px_keep_min_size_ratio,
-        bid_reduce_only,
-    ) {
+    } else if !bid_naked_exposed
+        && within_hysteresis(
+            hyst.last_bid_px,
+            hyst.last_bid_sz,
+            bid_l1,
+            bid_sz,
+            q_cfg.price_hysteresis_bps,
+            q_cfg.size_hysteresis_ratio,
+            rules.tick_size,
+            q_cfg.same_px_keep_min_size_ratio,
+            bid_reduce_only,
+        )
+    {
         SideAction::Keep
     } else {
         next_hyst.last_bid_px = Some(bid_l1);
@@ -573,17 +598,19 @@ pub fn compute_quotes_with_defense(
         next_hyst.last_ask_px = None;
         next_hyst.last_ask_sz = None;
         SideAction::CancelSide
-    } else if within_hysteresis(
-        hyst.last_ask_px,
-        hyst.last_ask_sz,
-        ask_l1,
-        ask_sz,
-        q_cfg.price_hysteresis_bps,
-        q_cfg.size_hysteresis_ratio,
-        rules.tick_size,
-        q_cfg.same_px_keep_min_size_ratio,
-        ask_reduce_only,
-    ) {
+    } else if !ask_naked_exposed
+        && within_hysteresis(
+            hyst.last_ask_px,
+            hyst.last_ask_sz,
+            ask_l1,
+            ask_sz,
+            q_cfg.price_hysteresis_bps,
+            q_cfg.size_hysteresis_ratio,
+            rules.tick_size,
+            q_cfg.same_px_keep_min_size_ratio,
+            ask_reduce_only,
+        )
+    {
         SideAction::Keep
     } else {
         next_hyst.last_ask_px = Some(ask_l1);
@@ -1407,6 +1434,153 @@ mod tests {
         assert!(
             matches!(d2.bid_action, SideAction::Keep),
             "must lock in place and never spiral-chase an 8ms penny-jumping bot"
+        );
+    }
+
+    #[test]
+    fn uncloseable_sub_lot_is_immune_to_aging_freeze_and_zeros_deterministically_in_two_fills() {
+        let (mut q_cfg, mut i_cfg, mut rules) = test_cfgs();
+        // 对齐 BULK US500-USD 主网真实 1e-8 数量步进（实盘成交如 0.00829008）
+        rules.step_size = 1e-8;
+        q_cfg.level_notional_usd = 140.0;
+        i_cfg.hard_cap_usd = 450.0;
+        i_cfg.asym_retreat_start_ratio = 0.35;
+
+        let tob = TopOfBook {
+            bid_px: 7230.000,
+            bid_sz: 10.0,
+            ask_px: 7230.400,
+            ask_sz: 10.0,
+            mid_px: 7230.200,
+            spread_bps: 0.553,
+        };
+        let two_hours_ns = 7_200 * 1_000_000_000_u64;
+
+        // 1. 复现 12-09 04:50–07:51 HKT 冻结 5 小时的 +$15.4 碎多仓（> $12.50 但 < $50 minNotional）：
+        // 即使挂了 2 小时，也绝不可触发 15 分钟 aging_skew 把买单踢飞 $3.40；且卖侧自动挂 ($140 + $15.4) 一步翻成标准整手！
+        let trapped_15_fresh = InventoryState {
+            net_size: 0.002135, // ~$15.44
+            long_held_since_ns: Some(two_hours_ns),
+            ..Default::default()
+        };
+        let trapped_15_aged = InventoryState {
+            net_size: 0.002135,
+            long_held_since_ns: Some(1_000),
+            ..Default::default()
+        };
+        let (d_fresh, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &trapped_15_fresh,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            two_hours_ns,
+        );
+        let (d_aged, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &trapped_15_aged,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            two_hours_ns,
+        );
+        assert!(
+            (l1_px(&d_aged.bid_action) - l1_px(&d_fresh.bid_action)).abs() < 1e-9,
+            "uncloseable <$50 sub-lot must be 100% immune to aging_skew freeze"
+        );
+
+        // 第 1 步卖出后：净仓从 +0.002135 翻为精确 -1 整手 (~-$140)
+        let ask_sz_step1 = match &d_aged.ask_action {
+            SideAction::Replace(qs) => qs[0].size,
+            other => panic!("expected Replace on ask, got {:?}", other),
+        };
+        let net_after_step1 = trapped_15_aged.net_size - ask_sz_step1;
+        assert!(
+            (net_after_step1.abs() * tob.mid_px - 140.0).abs() < 0.20,
+            "step 1 must flip sub-lot cleanly into ~1 full standard lot (-$140)"
+        );
+
+        // 第 2 步买入：持 -$140（处于 [$51, $238] 精确归零区间），买单不仅享 1-tick 抢队，而且成交后净仓精确 == 0！
+        let inv_step2 = InventoryState {
+            net_size: net_after_step1,
+            ..Default::default()
+        };
+        let (d_step2, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &inv_step2,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            two_hours_ns,
+        );
+        let bid_q_step2 = match &d_step2.bid_action {
+            SideAction::Replace(qs) => qs[0],
+            other => panic!("expected Replace on bid, got {:?}", other),
+        };
+        assert!((bid_q_step2.price - (tob.bid_px + rules.tick_size)).abs() < 1e-9);
+        let final_residual = inv_step2.net_size + bid_q_step2.size;
+        assert!(
+            final_residual.abs() < 1e-9,
+            "2-step netting must converge to exact 0.00000000, got {final_residual}"
+        );
+    }
+
+    #[test]
+    fn naked_stranded_quote_evacuates_immediately_when_external_bbo_retreats_behind_it() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        // 复现开盘外部买一闪撤 $0.07 (0.097 bps < 0.15 bps 价格死区，但 > 0.065 bps 裸露上限)：
+        // 旧买单 7233.393 孤立裸露在外部买一 7233.323 内侧 70 ticks，必须立即豁免死区撤回 7233.323！
+        let tob1 = TopOfBook {
+            bid_px: 7233.393,
+            bid_sz: 5.0,
+            ask_px: 7234.000,
+            ask_sz: 5.0,
+            mid_px: 7233.6965,
+            spread_bps: 0.839,
+        };
+        let (_, h1) = compute_quotes(
+            &tob1,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+
+        let tob_evaporated = TopOfBook {
+            bid_px: 7233.323,
+            bid_sz: 5.0,
+            ask_px: 7233.750,
+            ask_sz: 5.0,
+            mid_px: 7233.5365,
+            spread_bps: 0.590,
+        };
+        let (d_evac, _) = compute_quotes(
+            &tob_evaporated,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &h1,
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+        assert!(
+            (l1_px(&d_evac.bid_action) - 7233.323).abs() < 1e-9,
+            "naked stranded bid (0.097 bps < 0.15 bps hyst) must immediately retreat back to external BBO"
         );
     }
 }
