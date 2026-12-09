@@ -939,9 +939,173 @@ fn discover_sibling_signer_client_py(so_path: &Path) -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone)]
+pub struct LighterPositionEntry {
+    pub market_id: u32,
+    pub symbol: String,
+    /// 带符号净仓（多头 > 0，空头 < 0，由 Lighter `sign` * `position` 计算）
+    pub signed_position: f64,
+    pub avg_entry_price: f64,
+    pub position_value_usd: f64,
+    pub unrealized_pnl_usd: f64,
+    pub pending_order_count: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LighterAccountSnapshot {
+    pub account_index: i64,
+    pub account_type: i32,
+    pub collateral_usd: f64,
+    pub available_balance_usd: f64,
+    pub total_asset_value_usd: f64,
+    pub pending_order_count: u64,
+    pub positions: HashMap<String, LighterPositionEntry>,
+}
+
+impl LighterAccountSnapshot {
+    pub fn signed_position(&self, symbol: &str) -> f64 {
+        self.positions
+            .get(&symbol.trim().to_ascii_uppercase())
+            .map(|p| p.signed_position)
+            .unwrap_or(0.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LighterTxFillInfo {
+    pub status: i64,
+    pub fill_px: f64,
+    pub filled_sz: f64,
+    pub taker_fee_bps: f64,
+}
+
+/// 解析 Lighter `/api/v1/account?by=index&value=...` 真实账户快照与各标的带符号持仓
+pub fn parse_lighter_account_snapshot(raw: &Value) -> Result<LighterAccountSnapshot> {
+    let acct = raw
+        .get("accounts")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .unwrap_or(raw);
+    ensure!(
+        acct.is_object(),
+        "Lighter /api/v1/account response missing account object"
+    );
+
+    let account_index = acct
+        .get("account_index")
+        .or_else(|| acct.get("index"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let account_type = acct
+        .get("account_type")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
+    let collateral_usd = parse_f64(acct.get("collateral")).unwrap_or(0.0);
+    let available_balance_usd = parse_f64(acct.get("available_balance")).unwrap_or(0.0);
+    let total_asset_value_usd = parse_f64(acct.get("total_asset_value")).unwrap_or(collateral_usd);
+    let mut total_pending = parse_u64(acct.get("pending_order_count")).unwrap_or(0);
+
+    let mut positions = HashMap::new();
+    if let Some(pos_arr) = acct.get("positions").and_then(Value::as_array) {
+        for p in pos_arr {
+            let sym = p
+                .get("symbol")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if sym.is_empty() {
+                continue;
+            }
+            let market_id = parse_u64(p.get("market_id")).unwrap_or(0) as u32;
+            let sign_num = p.get("sign").and_then(Value::as_i64).unwrap_or(1);
+            let abs_pos = parse_f64(p.get("position")).unwrap_or(0.0).abs();
+            let signed_position = if sign_num < 0 { -abs_pos } else { abs_pos };
+            let avg_entry_price = parse_f64(p.get("avg_entry_price")).unwrap_or(0.0);
+            let position_value_usd = parse_f64(p.get("position_value")).unwrap_or(0.0);
+            let unrealized_pnl_usd = parse_f64(p.get("unrealized_pnl")).unwrap_or(0.0);
+            let pending = parse_u64(p.get("pending_order_count")).unwrap_or(0);
+            total_pending = total_pending.max(pending);
+
+            positions.insert(
+                sym.clone(),
+                LighterPositionEntry {
+                    market_id,
+                    symbol: sym,
+                    signed_position,
+                    avg_entry_price,
+                    position_value_usd,
+                    unrealized_pnl_usd,
+                    pending_order_count: pending,
+                },
+            );
+        }
+    }
+
+    Ok(LighterAccountSnapshot {
+        account_index,
+        account_type,
+        collateral_usd,
+        available_balance_usd,
+        total_asset_value_usd,
+        pending_order_count: total_pending,
+        positions,
+    })
+}
+
+/// 解析 Lighter `/api/v1/tx?by=hash&value=...` 链上真实撮合均价、数量与实收 Taker 费率（bps）
+pub fn parse_lighter_tx_fill(
+    raw: &Value,
+    price_decimals: u32,
+    size_decimals: u32,
+) -> Option<LighterTxFillInfo> {
+    let code = raw.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 200 && code != 0 {
+        return None;
+    }
+    let status = raw.get("status").and_then(Value::as_i64).unwrap_or(0);
+    let ev_str = raw.get("event_info").and_then(Value::as_str)?;
+    if ev_str.trim().is_empty() {
+        return None;
+    }
+    let ev: Value = serde_json::from_str(ev_str).ok()?;
+    let px_div = 10_f64.powi(price_decimals as i32);
+    let sz_div = 10_f64.powi(size_decimals as i32);
+
+    // 优先提取 taker order ("to") 的精确总成交量 (is - rs)，以及成交明细 ("t" 或 "ts")
+    let to_filled = ev.get("to").and_then(|to| {
+        let init_s = parse_f64(to.get("is"))?;
+        let rem_s = parse_f64(to.get("rs")).unwrap_or(0.0);
+        Some(((init_s - rem_s).max(0.0)) / sz_div)
+    });
+
+    if let Some(t) = ev.get("t") {
+        let raw_px = parse_f64(t.get("p"))?;
+        let raw_sz = parse_f64(t.get("s")).unwrap_or(0.0);
+        let tf_raw = parse_f64(t.get("tf")).unwrap_or(0.0);
+        let filled_sz = to_filled.unwrap_or(raw_sz / sz_div);
+        if raw_px > 0.0 && filled_sz > 0.0 {
+            return Some(LighterTxFillInfo {
+                status,
+                fill_px: raw_px / px_div,
+                filled_sz,
+                // Lighter event_info 中 tf=280 对应 2.80 bps (0.028%)，tf=0 对应 Standard 0 费率
+                taker_fee_bps: tf_raw / 100.0,
+            });
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
 pub struct LighterHedgeResult {
     pub tx_hash: Option<String>,
     pub submitted_base_amount: i64,
+    /// 经 `/api/v1/account` 持仓增量闭环核验的真实已对冲张数（杜绝 sendTx=200 但 IOC 0 成交假阳性！）
+    pub verified_filled_size: f64,
+    pub remaining_unhedged_size: f64,
+    pub fully_hedged: bool,
+    pub avg_fill_px: Option<f64>,
+    pub realized_taker_fee_bps: Option<f64>,
     pub limit_px: f64,
     pub rtt_ms: f64,
     pub attempts: usize,
@@ -1072,7 +1236,61 @@ impl LighterHedgeExecutor {
         Ok(nonce)
     }
 
-    /// 收到 Entropy 成交后 0ms 触发 Lighter IOC 对冲，失败时自动刷新 Nonce 并放大保护限价重试
+    pub fn account_index(&self) -> Option<i64> {
+        self.signer
+            .as_ref()
+            .map(LighterFfiSigner::account_index)
+            .or_else(|| {
+                env::var("LIGHTER_ACCOUNT_INDEX")
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+            })
+    }
+
+    /// 拉取 Lighter `/api/v1/account?by=index&value=...` 权威账户快照与真实持仓
+    pub async fn fetch_account_snapshot(&self) -> Result<LighterAccountSnapshot> {
+        let acct_idx = self
+            .account_index()
+            .context("missing Lighter account_index (set LIGHTER_ACCOUNT_INDEX)")?;
+        let url = format!(
+            "{}/api/v1/account?by=index&value={}",
+            self.rest_base, acct_idx
+        );
+        let raw: Value = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("GET /api/v1/account failed")?
+            .error_for_status()?
+            .json()
+            .await?;
+        parse_lighter_account_snapshot(&raw)
+    }
+
+    /// 查询单笔 `tx_hash` 的链上真实成交价格与费率（若 IOC 未成交被丢弃则返回 `Ok(None)`）
+    pub async fn fetch_tx_fill_info(
+        &self,
+        tx_hash: &str,
+        spec: &LighterMarketSpec,
+    ) -> Result<Option<LighterTxFillInfo>> {
+        let url = format!("{}/api/v1/tx?by=hash&value={}", self.rest_base, tx_hash);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("GET /api/v1/tx failed")?;
+        let body = resp.text().await.unwrap_or_default();
+        let raw: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        Ok(parse_lighter_tx_fill(
+            &raw,
+            spec.price_decimals,
+            spec.size_decimals,
+        ))
+    }
+
+    /// 兼容旧签名入口：内部直接走带真实仓位增量核验的 `hedge_ioc_verified`
     pub async fn hedge_ioc_with_retry(
         &self,
         lighter_symbol: &str,
@@ -1081,6 +1299,48 @@ impl LighterHedgeExecutor {
         touch_px: f64,
         base_slip_bps: f64,
         max_retries: usize,
+    ) -> Result<LighterHedgeResult> {
+        let res = self
+            .hedge_ioc_verified(
+                lighter_symbol,
+                None,
+                hedge_side,
+                size,
+                touch_px,
+                base_slip_bps,
+                max_retries,
+                None,
+                None,
+            )
+            .await?;
+        ensure!(
+            res.fully_hedged,
+            "Lighter IOC hedge incomplete after {} attempts: filled {:.6} / {:.6} {} (remaining {:.6})",
+            res.attempts,
+            res.verified_filled_size,
+            size,
+            lighter_symbol,
+            res.remaining_unhedged_size
+        );
+        Ok(res)
+    }
+
+    /// 收到 Entropy 成交后立即触发 Lighter IOC 闭环对冲：
+    /// 1) 每次尝试均优先读取 WS 共享 0ms 鲜活 Lighter BBO（淘汰等待 HL 750ms RTT 前的陈旧快照价）；
+    /// 2) `/api/v1/sendTx` 返回 `200` 仅代表 Sequencer 入队，必须通过 `/api/v1/account` 核验真实持仓变化 `Δpos`；
+    /// 3) 若 IOC 撞空（0 成交）或部分成交，自动阶梯放宽滑点（`+0 -> +25 -> +60 -> +110 bps`）对剩余未对冲量追单！
+    #[allow(clippy::too_many_arguments)]
+    pub async fn hedge_ioc_verified(
+        &self,
+        lighter_symbol: &str,
+        entropy_coin_key: Option<&str>,
+        hedge_side: Side,
+        target_size: f64,
+        fallback_touch_px: f64,
+        base_slip_bps: f64,
+        max_retries: usize,
+        live_lt_bbos: Option<&std::sync::RwLock<HashMap<String, VenueBbo>>>,
+        known_pos_before: Option<f64>,
     ) -> Result<LighterHedgeResult> {
         let signer = self
             .signer
@@ -1094,20 +1354,81 @@ impl LighterHedgeExecutor {
             self.sync_nonce().await?;
         }
 
-        let base_amount = spec.scale_base_amount(size)?;
+        let pos_before = match known_pos_before {
+            Some(p) if p.is_finite() => p,
+            _ => self.fetch_account_snapshot().await?.signed_position(&spec.symbol),
+        };
+
+        let min_step_sz = 10_f64.powi(-(spec.size_decimals as i32));
+        let done_tol_sz = spec.min_base_amount.max(min_step_sz * 0.5);
         let total_tries = max_retries.max(1);
-        let mut last_err = None;
+
+        let mut confirmed_filled = 0.0_f64;
+        let mut last_tx_hash: Option<String> = None;
+        let mut last_submitted_base: i64 = 0;
+        let mut last_limit_px = fallback_touch_px;
+        let mut total_rtt_ms = 0.0_f64;
+        let mut attempts_used = 0_usize;
+        let mut last_err: Option<anyhow::Error> = None;
 
         for attempt in 1..=total_tries {
-            // 每次重试微幅拓宽 5 bps 滑点保护上限，确保残仓快速出清
-            let eff_slip_bps = base_slip_bps + ((attempt - 1) as f64) * 5.0;
+            let remaining_sz = (target_size - confirmed_filled).max(0.0);
+            if remaining_sz < done_tol_sz {
+                break;
+            }
+
+            // 每次尝试动态读取最新 0ms WS 盘口触价，彻底解决 HL 750ms RTT 期间盘口剧震导致的旧价撞空
+            let fresh_touch_px = live_lt_bbos
+                .and_then(|lock| lock.read().ok())
+                .and_then(|map| {
+                    entropy_coin_key
+                        .and_then(|k| map.get(k).copied())
+                        .or_else(|| map.get(&spec.symbol).copied())
+                })
+                .filter(|b| b.is_valid())
+                .map(|b| match hedge_side {
+                    Side::Buy => b.ask_px,
+                    Side::Sell => b.bid_px,
+                })
+                .unwrap_or(fallback_touch_px);
+
+            // 若剩余残仓名义额已低于 Lighter 交易所硬门槛 min_quote_amount ($10)，Lighter 必拒单，直接跳出交由上层平残或锁定
+            if spec.min_quote_amount > 0.0 && remaining_sz * fresh_touch_px < spec.min_quote_amount {
+                tracing::warn!(
+                    symbol = %spec.symbol,
+                    remaining_sz,
+                    est_quote_usd = remaining_sz * fresh_touch_px,
+                    min_quote_amount = spec.min_quote_amount,
+                    "remaining unhedged leg is below Lighter min_quote_amount; stopping Lighter retry for residual"
+                );
+                break;
+            }
+
+            let base_amount = match spec.scale_base_amount(remaining_sz) {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            };
+
+            let extra_retry_slip = match attempt {
+                1 => 0.0,
+                2 => 25.0,
+                3 => 60.0,
+                _ => 110.0,
+            };
+            let eff_slip_bps = base_slip_bps.max(5.0) + extra_retry_slip;
             let raw_limit_px = match hedge_side {
-                Side::Buy => touch_px * (1.0 + eff_slip_bps / 10_000.0),
-                Side::Sell => touch_px * (1.0 - eff_slip_bps / 10_000.0),
+                Side::Buy => fresh_touch_px * (1.0 + eff_slip_bps / 10_000.0),
+                Side::Sell => fresh_touch_px * (1.0 - eff_slip_bps / 10_000.0),
             };
             let scaled_px = spec.scale_price(raw_limit_px, hedge_side)?;
             let nonce = self.next_nonce.fetch_add(1, Ordering::SeqCst);
             let client_oid = self.client_oid_seq.fetch_add(1, Ordering::Relaxed) as i64;
+            attempts_used = attempt;
+            last_submitted_base = base_amount;
+            last_limit_px = raw_limit_px;
 
             let signed = signer.sign_create_order(&LighterOrderSignParams {
                 market_index: spec.market_id,
@@ -1126,6 +1447,8 @@ impl LighterHedgeExecutor {
                 account_index: signer.account_index(),
             })?;
 
+            // 我们已显式传入精确计算的 `scaled_px` 限价保护；重试时关闭网关额外 `price_protection` 防止开盘巨震误拦对冲单
+            let price_prot = if attempt == 1 { "true" } else { "false" };
             let url = format!("{}/api/v1/sendTx", self.rest_base);
             let t0 = Instant::now();
             let send_res = self
@@ -1134,7 +1457,7 @@ impl LighterHedgeExecutor {
                 .form(&[
                     ("tx_type", signed.tx_type.to_string()),
                     ("tx_info", signed.tx_info),
-                    ("price_protection", "true".to_string()),
+                    ("price_protection", price_prot.to_string()),
                 ])
                 .send()
                 .await;
@@ -1142,6 +1465,7 @@ impl LighterHedgeExecutor {
             match send_res {
                 Ok(resp) => {
                     let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    total_rtt_ms += rtt_ms;
                     let status = resp.status();
                     let body_txt = resp.text().await.unwrap_or_default();
                     let parsed_v: Value = serde_json::from_str(&body_txt).unwrap_or(Value::Null);
@@ -1153,14 +1477,81 @@ impl LighterHedgeExecutor {
                             .and_then(Value::as_str)
                             .map(str::to_string)
                             .or(signed.tx_hash);
-                        return Ok(LighterHedgeResult {
-                            tx_hash,
-                            submitted_base_amount: base_amount,
-                            limit_px: raw_limit_px,
-                            rtt_ms,
-                            attempts: attempt,
-                        });
+                        last_tx_hash = tx_hash;
+
+                        // 关键闭环：等待 L2 撮合落块（实测 ~50-180ms）并轮询 `/api/v1/account` 核验真实仓位变化！
+                        for poll_idx in 0..3 {
+                            let wait_ms = if poll_idx == 0 { 180 } else { 160 };
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                            match self.fetch_account_snapshot().await {
+                                Ok(snap_after) => {
+                                    let pos_after = snap_after.signed_position(&spec.symbol);
+                                    let delta = pos_after - pos_before;
+                                    confirmed_filled = match hedge_side {
+                                        Side::Buy => delta.max(0.0),
+                                        Side::Sell => (-delta).max(0.0),
+                                    };
+                                    let rem = (target_size - confirmed_filled).max(0.0);
+                                    if rem < done_tol_sz {
+                                        break;
+                                    }
+                                    // 若账户已无 pending 订单且首轮 180ms 已过，说明 IOC 已被撮合引擎撤单（0 或部分成交），立即跳出追单！
+                                    if snap_after.pending_order_count == 0 && poll_idx >= 1 {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        symbol = %spec.symbol,
+                                        poll_idx,
+                                        "Lighter post-sendTx account position poll failed"
+                                    );
+                                }
+                            }
+                        }
+
+                        let rem_after = (target_size - confirmed_filled).max(0.0);
+                        if rem_after < done_tol_sz {
+                            let mut avg_fill_px = None;
+                            let mut realized_fee_bps = None;
+                            if let Some(ref h) = last_tx_hash {
+                                if let Ok(Some(tx_info)) = self.fetch_tx_fill_info(h, spec).await {
+                                    avg_fill_px = Some(tx_info.fill_px);
+                                    realized_fee_bps = Some(tx_info.taker_fee_bps);
+                                }
+                            }
+                            return Ok(LighterHedgeResult {
+                                tx_hash: last_tx_hash,
+                                submitted_base_amount: last_submitted_base,
+                                verified_filled_size: confirmed_filled,
+                                remaining_unhedged_size: 0.0,
+                                fully_hedged: true,
+                                avg_fill_px,
+                                realized_taker_fee_bps: realized_fee_bps,
+                                limit_px: last_limit_px,
+                                rtt_ms: total_rtt_ms,
+                                attempts: attempts_used,
+                            });
+                        }
+
+                        tracing::warn!(
+                            symbol = %spec.symbol,
+                            attempt,
+                            target_size,
+                            confirmed_filled,
+                            remaining_unhedged = rem_after,
+                            fresh_touch_px,
+                            limit_px = raw_limit_px,
+                            eff_slip_bps,
+                            "Lighter sendTx=200 but IOC did not fully fill on L2! Widening slippage with fresh BBO and retrying"
+                        );
+                        last_err = Some(anyhow::anyhow!(
+                            "Lighter IOC missed/partial on attempt {attempt}: filled {confirmed_filled:.6}/{target_size:.6}"
+                        ));
+                        continue;
                     }
+
                     last_err = Some(anyhow::anyhow!(
                         "Lighter /api/v1/sendTx HTTP {status} code={code}: {body_txt}"
                     ));
@@ -1170,14 +1561,41 @@ impl LighterHedgeExecutor {
                 }
             }
 
-            // 异常时立即重同步 Nonce 后快速重试
+            // HTTP / Nonce 异常时立即重同步 Nonce 后快速重试
             let _ = self.sync_nonce().await;
             if attempt < total_tries {
                 tokio::time::sleep(Duration::from_millis(25 * (attempt as u64))).await;
             }
         }
 
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Lighter IOC hedge exhausted retries")))
+        let remaining_unhedged = (target_size - confirmed_filled).max(0.0);
+        let fully_hedged = remaining_unhedged < done_tol_sz;
+        if confirmed_filled > 0.0 || last_tx_hash.is_some() {
+            let mut avg_fill_px = None;
+            let mut realized_fee_bps = None;
+            if confirmed_filled > 0.0 {
+                if let Some(ref h) = last_tx_hash {
+                    if let Ok(Some(tx_info)) = self.fetch_tx_fill_info(h, spec).await {
+                        avg_fill_px = Some(tx_info.fill_px);
+                        realized_fee_bps = Some(tx_info.taker_fee_bps);
+                    }
+                }
+            }
+            return Ok(LighterHedgeResult {
+                tx_hash: last_tx_hash,
+                submitted_base_amount: last_submitted_base,
+                verified_filled_size: confirmed_filled,
+                remaining_unhedged_size: if fully_hedged { 0.0 } else { remaining_unhedged },
+                fully_hedged,
+                avg_fill_px,
+                realized_taker_fee_bps: realized_fee_bps,
+                limit_px: last_limit_px,
+                rtt_ms: total_rtt_ms,
+                attempts: attempts_used.max(1),
+            });
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Lighter IOC hedge exhausted retries with 0 fill")))
     }
 }
 
@@ -1298,5 +1716,50 @@ signer.SignCreateOrder.restype = SignedTxResponse
 "#;
         let rep_bad = inspect_signer_client_py_source(py_broken).unwrap();
         assert!(rep_bad.matched_variant.is_none());
+    }
+
+    #[test]
+    fn parses_mainnet_lighter_account_snapshot_and_tx_fill_info() {
+        let acct_json = json!({
+            "code": 200,
+            "accounts": [{
+                "account_index": 281474976392832_i64,
+                "account_type": 1,
+                "collateral": "98.498307",
+                "available_balance": "94.701172",
+                "total_asset_value": "102.047797",
+                "pending_order_count": 0,
+                "positions": [{
+                    "market_id": 164,
+                    "symbol": "MU",
+                    "sign": -1,
+                    "position": "0.1690",
+                    "avg_entry_price": "673.72",
+                    "position_value": "110.309680",
+                    "unrealized_pnl": "3.549490",
+                    "pending_order_count": 0
+                }]
+            }]
+        });
+        let snap = parse_lighter_account_snapshot(&acct_json).unwrap();
+        assert_eq!(snap.account_type, 1);
+        assert!((snap.available_balance_usd - 94.701172).abs() < 1e-6);
+        assert!((snap.signed_position("MU") - (-0.1690)).abs() < 1e-8);
+        assert!((snap.signed_position("NVDA") - 0.0).abs() < 1e-8);
+
+        let tx_json = json!({
+            "code": 200,
+            "status": 3,
+            "event_info": r#"{"ms":164,"m":164,"t":{"p":67938,"s":760,"tf":280,"mf":28},"to":{"is":760,"p":67763,"rs":0,"st":3}}"#
+        });
+        let fill = parse_lighter_tx_fill(&tx_json, 2, 4).expect("should parse MU fill");
+        assert_eq!(fill.status, 3);
+        assert!((fill.fill_px - 679.38).abs() < 1e-6);
+        assert!((fill.filled_sz - 0.0760).abs() < 1e-8);
+        assert!((fill.taker_fee_bps - 2.80).abs() < 1e-6);
+
+        // IOC 撞空被丢弃的 tx (code=21500) 必须返回 None，绝不误判为成交
+        let dropped = json!({"code": 21500, "message": "transaction not found"});
+        assert!(parse_lighter_tx_fill(&dropped, 3, 3).is_none());
     }
 }

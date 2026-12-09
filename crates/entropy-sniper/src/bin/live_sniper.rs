@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::signal;
 use tokio::sync::mpsc;
@@ -34,6 +34,10 @@ struct Cli {
     /// 只读元数据探针：拉取 HIP-3 perpDexs + meta(dex="io") 动态 asset_id / growthMode 与 Lighter market_id
     #[arg(long)]
     probe_meta_only: bool,
+
+    /// 只读跨所持仓与保证金对账探针：拉取 Hyperliquid clearinghouseState(dex="io") + Lighter /api/v1/account 核查裸敞口
+    #[arg(long)]
+    probe_positions: bool,
 
     /// 上线前强制首单验费模式：打 1 笔极小额 IOC 单并通过 userFills 验证真实 Growth Mode 扣费档位 (bps)
     #[arg(long)]
@@ -71,6 +75,10 @@ enum MarketFeedEvent {
     },
     GrowthModePollFailed {
         consecutive_failures: u32,
+    },
+    CrossVenuePositionSync {
+        /// `(entropy_coin, hl_signed_szi, lt_signed_pos, ref_px)`
+        positions: Vec<(String, f64, f64, f64)>,
     },
 }
 
@@ -122,6 +130,11 @@ async fn main() -> Result<()> {
     // 2. 只读跨所元数据探针（无需私钥）
     if cli.probe_meta_only {
         return run_probe_meta_only(&cfg).await;
+    }
+
+    // 2b. 只读跨所持仓与裸敞口对账探针（零下单）
+    if cli.probe_positions {
+        return run_probe_positions(&cfg).await;
     }
 
     // 3. 首单验费闭环模式（强制验证真实 Growth Mode Taker 费率档位）
@@ -188,19 +201,74 @@ async fn main() -> Result<()> {
         );
     }
 
+    if !cfg.rth_only {
+        warn!(
+            "RTH_ONLY=false is set: non-regular US hours have thinner books and higher HL ioc_miss rates; consider RTH_ONLY=true"
+        );
+    }
+
+    // 启动期强制跨所权威持仓对账（防止带既有裸仓盲启动叠加风险！）
+    if !cfg.dry_run {
+        match fetch_cross_venue_positions(&hl_exec, &lt_exec, &cfg).await {
+            Ok((hl_val, lt_avail, lt_acct_type, synced)) => {
+                for (coin, hl_sz, lt_sz, ref_px) in &synced {
+                    engine.set_authoritative_positions(coin, *hl_sz, *lt_sz, *ref_px);
+                    let net_unhedged = hl_sz + lt_sz;
+                    info!(
+                        coin = %coin,
+                        hl_signed_sz = hl_sz,
+                        lt_signed_sz = lt_sz,
+                        net_unhedged_sz = net_unhedged,
+                        est_unhedged_usd = format!("{:.2}", net_unhedged.abs() * ref_px),
+                        "startup cross-venue position reconciled"
+                    );
+                }
+                info!(
+                    hl_account_value_usd = format!("{:.2}", hl_val),
+                    lt_available_balance_usd = format!("{:.2}", lt_avail),
+                    lt_account_type = lt_acct_type,
+                    total_unhedged_usd = format!("{:.2}", engine.total_unhedged_usd()),
+                    "verified cross-venue account balances & net unhedged exposure"
+                );
+                if engine.total_unhedged_usd() > cfg.max_unhedged_usd {
+                    error!(
+                        total_unhedged_usd = format!("{:.2}", engine.total_unhedged_usd()),
+                        max_unhedged_usd = cfg.max_unhedged_usd,
+                        "PRE-EXISTING UNHEDGED EXPOSURE EXCEEDS LIMIT! New snipes are paused by UnhedgedExposureActive until flattened (auto-rechecked every 60s)"
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "startup cross-venue position query failed; will retry on 60s position watchdog"
+                );
+            }
+        }
+    }
+
     info!(
         dry_run = cfg.dry_run,
+        rth_only = cfg.rth_only,
         min_res_edge_bps = cfg.min_res_edge_bps,
+        min_exec_touch_edge_bps = cfg.min_exec_touch_edge_bps,
+        min_ent_touch_notional_usd = cfg.min_ent_touch_notional_usd,
         min_signed_ret_1s_bps = cfg.min_signed_ret_1s_bps,
         order_notional_usd = cfg.order_notional_usd,
         max_symbol_net_usd = cfg.max_symbol_net_usd,
         daily_loss_limit_usd = cfg.daily_loss_limit_usd,
+        lighter_hedge_slip_bps = cfg.lighter_hedge_slip_bps,
+        lighter_hedge_max_retries = cfg.lighter_hedge_max_retries,
+        lighter_taker_fee_bps = cfg.lighter_taker_fee_bps,
+        emergency_unwind_on_hedge_fail = cfg.emergency_unwind_on_hedge_fail,
         moc_halt_before_close_mins = cfg.moc_halt_before_close_mins,
         audit_log_path = %cfg.audit_log_path,
         "live_sniper Step 3 initialized"
     );
 
     let (tx, mut rx) = mpsc::channel::<MarketFeedEvent>(8192);
+    let live_lt_bbos: Arc<RwLock<HashMap<String, VenueBbo>>> =
+        Arc::new(RwLock::new(HashMap::new()));
 
     // 启动 60s Growth Mode 看门狗协程
     {
@@ -209,6 +277,17 @@ async fn main() -> Result<()> {
         let coins_wd = target_ent_coins.clone();
         tokio::spawn(async move {
             run_growth_mode_watchdog(hl_wd, coins_wd, tx_wd).await;
+        });
+    }
+
+    // 实盘模式启动 60s 跨所真实仓位对账协程（手动平掉残仓后无需重启即可自动解锁）
+    if !cfg.dry_run {
+        let tx_pos = tx.clone();
+        let hl_pos = Arc::clone(&hl_exec);
+        let lt_pos = Arc::clone(&lt_exec);
+        let cfg_pos = cfg.clone();
+        tokio::spawn(async move {
+            run_position_reconcile_watchdog(hl_pos, lt_pos, cfg_pos, tx_pos).await;
         });
     }
 
@@ -222,12 +301,13 @@ async fn main() -> Result<()> {
         });
     }
 
-    // 启动 Lighter `order_book/{id}` WS 协程（严格校验 begin_nonce == prev_nonce）
+    // 启动 Lighter `order_book/{id}` WS 协程（严格校验 begin_nonce == prev_nonce 并直写 0ms 共享最新盘口缓存）
     {
         let tx_lt = tx.clone();
         let ws_url = cfg.lighter_ws_url.clone();
+        let bbo_cache_lt = Arc::clone(&live_lt_bbos);
         tokio::spawn(async move {
-            run_lighter_bbo_ws(ws_url, lt_market_to_ent, tx_lt).await;
+            run_lighter_bbo_ws(ws_url, lt_market_to_ent, bbo_cache_lt, tx_lt).await;
         });
     }
 
@@ -274,6 +354,25 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
+                    MarketFeedEvent::CrossVenuePositionSync { positions } => {
+                        let prev_unhedged = engine.total_unhedged_usd();
+                        for (coin, hl_sz, lt_sz, ref_px) in positions {
+                            engine.set_authoritative_positions(&coin, hl_sz, lt_sz, ref_px);
+                        }
+                        let now_unhedged = engine.total_unhedged_usd();
+                        if prev_unhedged > cfg.max_unhedged_usd && now_unhedged <= cfg.max_unhedged_usd {
+                            info!(
+                                total_unhedged_usd = format!("{:.2}", now_unhedged),
+                                "cross-venue unhedged exposure resolved below threshold; resuming normal sniping"
+                            );
+                        } else if now_unhedged > cfg.max_unhedged_usd {
+                            warn!(
+                                total_unhedged_usd = format!("{:.2}", now_unhedged),
+                                max_unhedged_usd = cfg.max_unhedged_usd,
+                                "60s position sync: unhedged exposure remains above threshold; keeping new snipes locked"
+                            );
+                        }
+                    }
                     MarketFeedEvent::EntropyBbo { coin, bbo } => {
                         engine.on_entropy_bbo(&coin, bbo);
                     }
@@ -310,7 +409,10 @@ async fn main() -> Result<()> {
                                     continue;
                                 }
 
-                                // === 实盘双腿执行：先打 Entropy IOC，一旦成交 0ms 立即 FFI 签 Lighter IOC 对冲 ===
+                                // === 实盘双腿执行：先打 Entropy IOC，成交返回瞬间读取 0ms 最新 Lighter WS BBO 闭环核验对冲 ===
+                                let known_lt_pos_before = engine
+                                    .symbol_positions(&intent.entropy_coin)
+                                    .map(|(_, lt)| lt);
                                 let hl_res = hl_exec
                                     .place_ioc_order(
                                         &intent.entropy_coin,
@@ -331,44 +433,89 @@ async fn main() -> Result<()> {
                                             Side::Buy => Side::Sell,
                                             Side::Sell => Side::Buy,
                                         };
+                                        let sign_mult = match hedge_side {
+                                            Side::Buy => 1.0,
+                                            Side::Sell => -1.0,
+                                        };
 
-                                        // 先记入 Entropy 单腿敞口；若对冲失败，unhedged_usd 门控立即锁死后续新开仓
+                                        // 先记入 Entropy 腿真实敞口；只有 Lighter 权威仓位增量核验通过的张数才允许抵消敞口！
                                         engine.record_leg_fills(&intent.entropy_coin, ent_signed, 0.0);
 
-                                        match lt_exec
-                                            .hedge_ioc_with_retry(
-                                                &intent.lighter_symbol,
-                                                hedge_side,
-                                                fill.filled_sz,
-                                                intent.lighter_hedge_touch_px,
-                                                cfg.lighter_hedge_slip_bps,
-                                                cfg.lighter_hedge_max_retries,
-                                            )
-                                            .await
-                                        {
-                                            Ok(hedge) => {
-                                                let lt_signed = -ent_signed;
+                                        let lt_min_quote_usd = lt_exec
+                                            .market_spec(&intent.lighter_symbol)
+                                            .map(|s| s.min_quote_amount)
+                                            .unwrap_or(10.0)
+                                            .max(10.0);
+                                        let filled_notional_usd = fill.filled_sz * fill.avg_px;
+
+                                        // 若极小额部分成交 (< $10.0 Lighter min_quote_amount)，Lighter 无法下单，直接原地平回 Entropy！
+                                        let hedge_outcome = if filled_notional_usd < lt_min_quote_usd {
+                                            warn!(
+                                                coin = %intent.entropy_coin,
+                                                filled_sz = fill.filled_sz,
+                                                filled_notional_usd,
+                                                lt_min_quote_usd,
+                                                "Entropy partial fill is below Lighter min_quote_amount ($10); unwinding directly on Entropy"
+                                            );
+                                            Err(anyhow::anyhow!(
+                                                "Entropy partial fill ${filled_notional_usd:.2} < Lighter min_quote_amount ${lt_min_quote_usd:.2}"
+                                            ))
+                                        } else {
+                                            lt_exec
+                                                .hedge_ioc_verified(
+                                                    &intent.lighter_symbol,
+                                                    Some(&intent.entropy_coin),
+                                                    hedge_side,
+                                                    fill.filled_sz,
+                                                    intent.lighter_hedge_touch_px,
+                                                    cfg.lighter_hedge_slip_bps,
+                                                    cfg.lighter_hedge_max_retries,
+                                                    Some(&live_lt_bbos),
+                                                    known_lt_pos_before,
+                                                )
+                                                .await
+                                        };
+
+                                        match hedge_outcome {
+                                            Ok(hedge) if hedge.fully_hedged => {
+                                                let lt_signed = sign_mult * hedge.verified_filled_size;
                                                 engine.record_leg_fills(&intent.entropy_coin, 0.0, lt_signed);
 
-                                                // 保守按双腿触价差 - 预估费率更新日内风控盈亏计步器
+                                                let eff_lt_px = hedge
+                                                    .avg_fill_px
+                                                    .unwrap_or(intent.lighter_hedge_touch_px);
+                                                let eff_lt_fee_bps = hedge
+                                                    .realized_taker_fee_bps
+                                                    .unwrap_or(cfg.lighter_taker_fee_bps);
                                                 let gross_usd = match intent.ent_side {
-                                                    Side::Buy => (intent.lighter_hedge_touch_px - fill.avg_px) * fill.filled_sz,
-                                                    Side::Sell => (fill.avg_px - intent.lighter_hedge_touch_px) * fill.filled_sz,
+                                                    Side::Buy => (eff_lt_px - fill.avg_px) * hedge.verified_filled_size,
+                                                    Side::Sell => (fill.avg_px - eff_lt_px) * hedge.verified_filled_size,
                                                 };
-                                                let est_fee_usd = fill.avg_px * fill.filled_sz * (cfg.max_allowed_taker_fee_bps / 10_000.0);
-                                                engine.record_realized_pnl(gross_usd - est_fee_usd);
+                                                let est_hl_fee_usd = fill.avg_px
+                                                    * fill.filled_sz
+                                                    * (cfg.max_allowed_taker_fee_bps / 10_000.0);
+                                                let est_lt_fee_usd = eff_lt_px
+                                                    * hedge.verified_filled_size
+                                                    * (eff_lt_fee_bps / 10_000.0);
+                                                let trade_net_pnl_usd =
+                                                    gross_usd - est_hl_fee_usd - est_lt_fee_usd;
+                                                engine.record_realized_pnl(trade_net_pnl_usd);
 
                                                 info!(
                                                     coin = %intent.entropy_coin,
                                                     side = ?intent.ent_side,
                                                     filled_sz = fill.filled_sz,
+                                                    lt_verified_sz = hedge.verified_filled_size,
                                                     ent_avg_px = fill.avg_px,
+                                                    lt_avg_px = ?hedge.avg_fill_px,
+                                                    lt_fee_bps = ?hedge.realized_taker_fee_bps,
                                                     hl_rtt_ms = format!("{:.1}", fill.rtt_ms),
                                                     lt_rtt_ms = format!("{:.1}", hedge.rtt_ms),
                                                     lt_attempts = hedge.attempts,
                                                     lt_tx_hash = ?hedge.tx_hash,
+                                                    trade_net_pnl_usd = format!("{:+.4}", trade_net_pnl_usd),
                                                     daily_est_pnl_usd = format!("{:+.3}", engine.realized_daily_pnl_usd()),
-                                                    "LIVE SNIPE + 0ms LIGHTER IOC HEDGE COMPLETED"
+                                                    "LIVE SNIPE + VERIFIED LIGHTER POSITION HEDGE COMPLETED"
                                                 );
                                                 let rec = json!({
                                                     "event": "live_snipe_hedged",
@@ -376,36 +523,146 @@ async fn main() -> Result<()> {
                                                     "coin": intent.entropy_coin,
                                                     "side": format!("{:?}", intent.ent_side),
                                                     "filled_sz": fill.filled_sz,
+                                                    "lt_verified_filled_sz": hedge.verified_filled_size,
+                                                    "fully_hedged": true,
                                                     "ent_avg_px": fill.avg_px,
                                                     "ent_oid": fill.oid,
                                                     "hl_rtt_ms": fill.rtt_ms,
                                                     "lt_touch_px": intent.lighter_hedge_touch_px,
+                                                    "lt_avg_fill_px": hedge.avg_fill_px,
+                                                    "lt_realized_fee_bps": hedge.realized_taker_fee_bps,
                                                     "lt_limit_px": hedge.limit_px,
                                                     "lt_rtt_ms": hedge.rtt_ms,
                                                     "lt_attempts": hedge.attempts,
                                                     "lt_tx_hash": hedge.tx_hash,
                                                     "res_edge_bps": intent.res_edge_bps,
+                                                    "exec_touch_edge_bps": intent.exec_touch_edge_bps,
                                                     "ema_basis_bps": intent.ema_basis_bps,
                                                     "ret_1s_bps": intent.signed_ret_1s_bps,
+                                                    "trade_net_pnl_usd": trade_net_pnl_usd,
                                                 });
                                                 let _ = writeln!(audit_file, "{rec}");
                                                 let _ = audit_file.flush();
                                             }
-                                            Err(e) => {
+                                            other => {
+                                                let (hedged_sz, err_summary, lt_tx_hash, lt_attempts) =
+                                                    match other {
+                                                        Ok(partial) => (
+                                                            partial.verified_filled_size,
+                                                            format!(
+                                                                "incomplete Lighter hedge after {} attempts: filled {:.6}/{:.6}",
+                                                                partial.attempts,
+                                                                partial.verified_filled_size,
+                                                                fill.filled_sz
+                                                            ),
+                                                            partial.tx_hash,
+                                                            partial.attempts,
+                                                        ),
+                                                        Err(e) => (0.0, e.to_string(), None, 0),
+                                                    };
+                                                if hedged_sz > 0.0 {
+                                                    engine.record_leg_fills(
+                                                        &intent.entropy_coin,
+                                                        0.0,
+                                                        sign_mult * hedged_sz,
+                                                    );
+                                                }
+                                                let unhedged_rem_sz =
+                                                    (fill.filled_sz - hedged_sz).max(0.0);
+                                                let mut unwound_sz = 0.0_f64;
+                                                let mut unwind_avg_px = None;
+
+                                                // 自动紧急自平保护：立即在 Entropy 发送反向 reduce_only IOC 消除裸露残仓！
+                                                if cfg.emergency_unwind_on_hedge_fail
+                                                    && unhedged_rem_sz > 1e-8
+                                                {
+                                                    let unwind_px = match hedge_side {
+                                                        Side::Buy => fill.avg_px * 1.006,  // +60 bps reduce_only 平空
+                                                        Side::Sell => fill.avg_px * 0.994, // -60 bps reduce_only 平多
+                                                    };
+                                                    match hl_exec
+                                                        .place_ioc_order(
+                                                            &intent.entropy_coin,
+                                                            hedge_side,
+                                                            unwind_px,
+                                                            unhedged_rem_sz,
+                                                            true,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(uf) if uf.filled_sz > 0.0 => {
+                                                            unwound_sz = uf.filled_sz;
+                                                            unwind_avg_px = Some(uf.avg_px);
+                                                            let unwind_ent_signed =
+                                                                sign_mult * uf.filled_sz;
+                                                            engine.record_leg_fills(
+                                                                &intent.entropy_coin,
+                                                                unwind_ent_signed,
+                                                                0.0,
+                                                            );
+                                                            let unwind_pnl = match intent.ent_side {
+                                                                Side::Buy => {
+                                                                    (uf.avg_px - fill.avg_px)
+                                                                        * uf.filled_sz
+                                                                }
+                                                                Side::Sell => {
+                                                                    (fill.avg_px - uf.avg_px)
+                                                                        * uf.filled_sz
+                                                                }
+                                                            } - (fill.avg_px + uf.avg_px)
+                                                                * uf.filled_sz
+                                                                * (cfg.max_allowed_taker_fee_bps
+                                                                    / 10_000.0);
+                                                            engine.record_realized_pnl(unwind_pnl);
+                                                            warn!(
+                                                                coin = %intent.entropy_coin,
+                                                                unwound_sz,
+                                                                unwind_avg_px = uf.avg_px,
+                                                                unwind_pnl_usd = format!("{:+.4}", unwind_pnl),
+                                                                remaining_unhedged_usd = format!("{:.2}", engine.total_unhedged_usd()),
+                                                                "EMERGENCY ENTROPY REDUCE_ONLY UNWIND EXECUTED AFTER INCOMPLETE LIGHTER HEDGE"
+                                                            );
+                                                        }
+                                                        Ok(miss) => {
+                                                            error!(
+                                                                coin = %intent.entropy_coin,
+                                                                status = %miss.raw_status,
+                                                                "emergency Entropy reduce_only unwind missed (0 fill)!"
+                                                            );
+                                                        }
+                                                        Err(ue) => {
+                                                            error!(
+                                                                error = %ue,
+                                                                coin = %intent.entropy_coin,
+                                                                "emergency Entropy reduce_only unwind submission failed!"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+
                                                 error!(
-                                                    error = %e,
+                                                    reason = %err_summary,
                                                     coin = %intent.entropy_coin,
-                                                    unhedged_sz = ent_signed,
-                                                    unhedged_usd = engine.total_unhedged_usd(),
-                                                    "CRITICAL: Lighter IOC hedge failed after retries! Unhedged exposure lock engaged"
+                                                    hl_filled_sz = fill.filled_sz,
+                                                    lt_verified_hedged_sz = hedged_sz,
+                                                    ent_emergency_unwound_sz = unwound_sz,
+                                                    residual_unhedged_usd = format!("{:.2}", engine.total_unhedged_usd()),
+                                                    "LIGHTER HEDGE INCOMPLETE OR UNWOUND; verified net exposure updated"
                                                 );
                                                 let rec = json!({
-                                                    "event": "critical_unhedged_leg",
+                                                    "event": "critical_unhedged_or_unwound_leg",
                                                     "ts_ms": now_ms(),
                                                     "coin": intent.entropy_coin,
-                                                    "ent_signed_sz": ent_signed,
+                                                    "ent_side": format!("{:?}", intent.ent_side),
+                                                    "hl_filled_sz": fill.filled_sz,
                                                     "ent_avg_px": fill.avg_px,
-                                                    "error": e.to_string(),
+                                                    "lt_verified_hedged_sz": hedged_sz,
+                                                    "lt_attempts": lt_attempts,
+                                                    "lt_tx_hash": lt_tx_hash,
+                                                    "ent_emergency_unwound_sz": unwound_sz,
+                                                    "ent_unwind_avg_px": unwind_avg_px,
+                                                    "residual_unhedged_usd": engine.total_unhedged_usd(),
+                                                    "error": err_summary,
                                                 });
                                                 let _ = writeln!(audit_file, "{rec}");
                                                 let _ = audit_file.flush();
@@ -430,6 +687,9 @@ async fn main() -> Result<()> {
                                     }
                                 }
 
+                                // 排空阻塞发单 (~750ms) 期间在通道里积压的旧 WS 行情帧（仅推进盘口/EMA 状态，绝不拿过期帧连续误开第 2 枪！）
+                                drain_queued_feed_events(&mut rx, &mut engine, &target_ent_coins);
+
                                 if engine.is_daily_halted() {
                                     error!(
                                         daily_pnl_usd = engine.realized_daily_pnl_usd(),
@@ -451,6 +711,148 @@ async fn main() -> Result<()> {
             }
         }
     }
+}
+
+fn drain_queued_feed_events(
+    rx: &mut mpsc::Receiver<MarketFeedEvent>,
+    engine: &mut SniperStrategyEngine,
+    target_ent_coins: &[String],
+) {
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            MarketFeedEvent::EntropyBbo { coin, bbo } => {
+                engine.on_entropy_bbo(&coin, bbo);
+            }
+            MarketFeedEvent::LighterBbo { coin, bbo } => {
+                engine.ingest_lighter_bbo_passive(&coin, bbo);
+            }
+            MarketFeedEvent::GrowthModeRefresh { states } => {
+                for (coin, enabled) in states {
+                    engine.set_growth_mode(&coin, enabled);
+                }
+            }
+            MarketFeedEvent::GrowthModePollFailed {
+                consecutive_failures,
+            } => {
+                if consecutive_failures >= 3 {
+                    for coin in target_ent_coins {
+                        engine.set_growth_mode(coin, false);
+                    }
+                }
+            }
+            MarketFeedEvent::CrossVenuePositionSync { positions } => {
+                for (coin, hl_sz, lt_sz, ref_px) in positions {
+                    engine.set_authoritative_positions(&coin, hl_sz, lt_sz, ref_px);
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_cross_venue_positions(
+    hl_exec: &HlHip3Executor,
+    lt_exec: &LighterHedgeExecutor,
+    cfg: &LiveSniperConfig,
+) -> Result<(f64, f64, i32, Vec<(String, f64, f64, f64)>)> {
+    let hl_snap = hl_exec.fetch_hip3_account_snapshot(None).await?;
+    let lt_snap = lt_exec.fetch_account_snapshot().await?;
+    let mut out = Vec::with_capacity(cfg.pairs.len());
+
+    for pair in &cfg.pairs {
+        let hl_sz = hl_snap.signed_position(&pair.entropy_coin);
+        let lt_sz = lt_snap.signed_position(&pair.lighter_symbol);
+        let ref_px = hl_snap
+            .positions
+            .get(&pair.entropy_coin)
+            .filter(|p| p.signed_szi.abs() > 1e-12 && p.position_value_usd > 0.0)
+            .map(|p| p.position_value_usd / p.signed_szi.abs())
+            .or_else(|| {
+                lt_snap
+                    .positions
+                    .get(&pair.lighter_symbol)
+                    .filter(|p| p.signed_position.abs() > 1e-12 && p.position_value_usd > 0.0)
+                    .map(|p| p.position_value_usd / p.signed_position.abs())
+            })
+            .or_else(|| {
+                hl_snap
+                    .positions
+                    .get(&pair.entropy_coin)
+                    .map(|p| p.entry_px)
+                    .filter(|&px| px > 0.0)
+            })
+            .unwrap_or(0.0);
+        out.push((pair.entropy_coin.clone(), hl_sz, lt_sz, ref_px));
+    }
+
+    Ok((
+        hl_snap.account_value_usd,
+        lt_snap.available_balance_usd,
+        lt_snap.account_type,
+        out,
+    ))
+}
+
+async fn run_position_reconcile_watchdog(
+    hl_exec: Arc<HlHip3Executor>,
+    lt_exec: Arc<LighterHedgeExecutor>,
+    cfg: LiveSniperConfig,
+    tx: mpsc::Sender<MarketFeedEvent>,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(60));
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        match fetch_cross_venue_positions(&hl_exec, &lt_exec, &cfg).await {
+            Ok((_, _, _, positions)) => {
+                let _ = tx
+                    .send(MarketFeedEvent::CrossVenuePositionSync { positions })
+                    .await;
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "60s cross-venue position reconciliation poll failed"
+                );
+            }
+        }
+    }
+}
+
+async fn run_probe_positions(cfg: &LiveSniperConfig) -> Result<()> {
+    let hl_exec = HlHip3Executor::new(&cfg.hl_rest_base, HIP3_DEX_NAME, None)?;
+    let lt_exec = LighterHedgeExecutor::new(&cfg.lighter_rest_base, None)?;
+    let (hl_val, lt_avail, lt_acct_type, rows) =
+        fetch_cross_venue_positions(&hl_exec, &lt_exec, cfg).await?;
+
+    println!("=== CROSS-VENUE POSITION & COLLATERAL REPORT ===");
+    println!(
+        "Hyperliquid (dex='io') Account Value : ${:.4}",
+        hl_val
+    );
+    println!(
+        "Lighter Available Balance            : ${:.4} (account_type={} [0=Standard 0-fee, 1=Premium ~2.8bps])",
+        lt_avail, lt_acct_type
+    );
+    let mut total_unhedged_usd = 0.0_f64;
+    for (coin, hl_sz, lt_sz, ref_px) in rows {
+        let net_sz = hl_sz + lt_sz;
+        let unhedged_usd = net_sz.abs() * ref_px;
+        total_unhedged_usd += unhedged_usd;
+        println!(
+            "  {:10} | HL szi: {:+10.4} | Lighter pos: {:+10.4} | Net unhedged: {:+10.4} (~${:.2})",
+            coin, hl_sz, lt_sz, net_sz, unhedged_usd
+        );
+    }
+    let status = if total_unhedged_usd <= cfg.max_unhedged_usd {
+        "CLEAN (READY FOR LIVE)"
+    } else {
+        "WARNING: UNHEDGED EXPOSURE EXCEEDS MAX_UNHEDGED_USD — FLATTEN BEFORE NEW SNIPES"
+    };
+    println!(
+        "Total Unhedged Exposure              : ${:.2} (threshold <= ${:.2}) -> {}",
+        total_unhedged_usd, cfg.max_unhedged_usd, status
+    );
+    Ok(())
 }
 
 async fn run_probe_meta_only(cfg: &LiveSniperConfig) -> Result<()> {
@@ -770,6 +1172,7 @@ fn parse_hl_bbo_frame(v: &Value, ts_ms: u64) -> Option<(String, VenueBbo)> {
 async fn run_lighter_bbo_ws(
     ws_url: String,
     market_to_ent: HashMap<u32, String>,
+    bbo_cache: Arc<RwLock<HashMap<String, VenueBbo>>>,
     tx: mpsc::Sender<MarketFeedEvent>,
 ) {
     loop {
@@ -872,6 +1275,9 @@ async fn run_lighter_bbo_ws(
 
                                     let ts = now_ms();
                                     if let Some(bbo) = book.top_bbo(ts) {
+                                        if let Ok(mut guard) = bbo_cache.write() {
+                                            guard.insert(ent_coin.clone(), bbo);
+                                        }
                                         let _ = tx.try_send(MarketFeedEvent::LighterBbo {
                                             coin: ent_coin.clone(),
                                             bbo,

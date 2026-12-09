@@ -74,8 +74,12 @@ pub struct LiveSniperConfig {
     pub basis_ema_secs: f64,
     /// EMA 预热时长（默认 60s）
     pub basis_warmup_secs: u64,
-    /// 最小残差边际（P0 实盘门槛默认 6.0 bps）
+    /// 最小残差边际（中枢口径，默认 6.0 bps）
     pub min_res_edge_bps: f64,
+    /// 剥离常驻基差后的跨所可执行对冲触价最小边际（买看 Lighter bid - Entropy ask，卖看 Entropy bid - Lighter ask，默认 4.8 bps，严格覆盖双腿 ~3.7 bps 费率并拦截 MU 宽点差伪信号）
+    pub min_exec_touch_edge_bps: f64,
+    /// Entropy 顶档挂单最小名义厚度（USD，默认 $25.0，过滤 <$10~$15 极薄碎单防低于 Lighter min_quote_amount=$10）
+    pub min_ent_touch_notional_usd: f64,
     /// 因果带符号 1s 顺向收益率门槛（买 >= +4.0 bps / 卖 <= -4.0 bps）
     pub min_signed_ret_1s_bps: f64,
     /// 单标的同方向冷却时间（默认 1800 ms）
@@ -98,14 +102,20 @@ pub struct LiveSniperConfig {
     pub max_unhedged_usd: f64,
     /// 日内累计亏损硬熔断（默认 $20.0）
     pub daily_loss_limit_usd: f64,
-    /// Entropy Taker IOC 限价额外保护容差（默认 0.5 bps，贴触发价吃单防滑穿）
+    /// Entropy Taker IOC 基础限价保护容差（默认 0.5 bps）
     pub ent_ioc_slip_bps: f64,
-    /// Lighter IOC 对冲限价最大容忍滑点（默认 15.0 bps，确保 0ms IOC 必成）
+    /// Entropy Taker IOC 按富余边际动态分配的最大滑点容差（默认 2.5 bps，修复 NVDA $0.01 Tick = 0.76 bps 下 0.5 bps 被取整为 0 Tick 的漏单问题）
+    pub max_ent_ioc_slip_bps: f64,
+    /// Lighter IOC 对冲首轮限价最大容忍滑点（默认 25.0 bps，叠加重试自动阶梯拓宽以应对 HL 750ms RTT 期间的开盘震荡）
     pub lighter_hedge_slip_bps: f64,
-    /// Lighter 残仓重试次数（默认 3 次）
+    /// Lighter 残仓闭环追单重试次数（默认 4 次）
     pub lighter_hedge_max_retries: usize,
     /// Growth Mode Taker 费率上限门槛（bps，默认 1.5 bps；首单验费超限即判定 NO-GO）
     pub max_allowed_taker_fee_bps: f64,
+    /// Lighter 对冲腿预估 Taker 费率（bps，Premium 账户链上实测 tf=280 即 2.80 bps；若切回 Standard 0 费率账户可配 0.0）
+    pub lighter_taker_fee_bps: f64,
+    /// 当对冲腿极端失败或部分成交残量低于 Lighter $10 门槛时，是否立即在 Entropy 发 reduce_only IOC 原地平掉裸残仓（默认 true）
+    pub emergency_unwind_on_hedge_fail: bool,
 
     // --- 时段门控 ---
     /// 仅在美股常规交易时段（09:30–16:00 ET）允许开新仓
@@ -135,6 +145,8 @@ impl Default for LiveSniperConfig {
             basis_ema_secs: 180.0,
             basis_warmup_secs: 60,
             min_res_edge_bps: 6.0,
+            min_exec_touch_edge_bps: 4.8,
+            min_ent_touch_notional_usd: 25.0,
             min_signed_ret_1s_bps: 4.0,
             cooldown_ms: 1_800,
             max_ent_bbo_age_ms: 12_000,
@@ -146,9 +158,12 @@ impl Default for LiveSniperConfig {
             max_unhedged_usd: 25.0,
             daily_loss_limit_usd: 20.0,
             ent_ioc_slip_bps: 0.5,
-            lighter_hedge_slip_bps: 15.0,
-            lighter_hedge_max_retries: 3,
+            max_ent_ioc_slip_bps: 2.5,
+            lighter_hedge_slip_bps: 25.0,
+            lighter_hedge_max_retries: 4,
             max_allowed_taker_fee_bps: 1.5,
+            lighter_taker_fee_bps: 2.8,
+            emergency_unwind_on_hedge_fail: true,
             rth_only: true,
             moc_halt_before_close_mins: 15,
             moc_halt_after_close_mins: 5,
@@ -205,6 +220,10 @@ impl LiveSniperConfig {
         cfg.basis_ema_secs = env_f64("BASIS_EMA_SECS", cfg.basis_ema_secs);
         cfg.basis_warmup_secs = env_u64("BASIS_WARMUP_SECS", cfg.basis_warmup_secs);
         cfg.min_res_edge_bps = env_f64("MIN_RES_EDGE_BPS", cfg.min_res_edge_bps);
+        cfg.min_exec_touch_edge_bps =
+            env_f64("MIN_EXEC_TOUCH_EDGE_BPS", cfg.min_exec_touch_edge_bps);
+        cfg.min_ent_touch_notional_usd =
+            env_f64("MIN_ENT_TOUCH_NOTIONAL_USD", cfg.min_ent_touch_notional_usd);
         cfg.min_signed_ret_1s_bps = env_f64("MIN_SIGNED_RET_1S_BPS", cfg.min_signed_ret_1s_bps);
         cfg.cooldown_ms = env_u64("COOLDOWN_MS", cfg.cooldown_ms);
         cfg.max_ent_bbo_age_ms = env_u64("MAX_ENT_BBO_AGE_MS", cfg.max_ent_bbo_age_ms);
@@ -216,9 +235,19 @@ impl LiveSniperConfig {
         cfg.max_unhedged_usd = env_f64("MAX_UNHEDGED_USD", cfg.max_unhedged_usd);
         cfg.daily_loss_limit_usd = env_f64("DAILY_LOSS_LIMIT_USD", cfg.daily_loss_limit_usd);
         cfg.ent_ioc_slip_bps = env_f64("ENT_IOC_SLIP_BPS", cfg.ent_ioc_slip_bps);
+        cfg.max_ent_ioc_slip_bps = env_f64("MAX_ENT_IOC_SLIP_BPS", cfg.max_ent_ioc_slip_bps);
         cfg.lighter_hedge_slip_bps = env_f64("LIGHTER_HEDGE_SLIP_BPS", cfg.lighter_hedge_slip_bps);
+        if let Ok(v) = env::var("LIGHTER_HEDGE_MAX_RETRIES") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                cfg.lighter_hedge_max_retries = n.max(1);
+            }
+        }
         cfg.max_allowed_taker_fee_bps =
             env_f64("MAX_ALLOWED_TAKER_FEE_BPS", cfg.max_allowed_taker_fee_bps);
+        cfg.lighter_taker_fee_bps = env_f64("LIGHTER_TAKER_FEE_BPS", cfg.lighter_taker_fee_bps);
+        if let Ok(v) = env::var("EMERGENCY_UNWIND_ON_HEDGE_FAIL") {
+            cfg.emergency_unwind_on_hedge_fail = !v.trim().eq_ignore_ascii_case("false");
+        }
 
         if let Ok(v) = env::var("RTH_ONLY") {
             cfg.rth_only = !v.trim().eq_ignore_ascii_case("false");

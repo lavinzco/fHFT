@@ -203,6 +203,8 @@ pub struct SnipeIntent {
     pub lighter_hedge_touch_px: f64,
     pub ema_basis_bps: f64,
     pub res_edge_bps: f64,
+    /// 剥离基差后的真实对冲盘口可执行触价边际（买看 Lighter bid，卖看 Lighter ask）
+    pub exec_touch_edge_bps: f64,
     pub signed_ret_1s_bps: f64,
     pub ent_bbo_age_ms: u64,
 }
@@ -219,6 +221,8 @@ pub enum RejectReason {
     BasisWarmingUp,
     InsufficientMomentum,
     InsufficientResidualEdge,
+    InsufficientExecutableTouchEdge,
+    InsufficientTopLiquidity,
     SamePriceDeduplicated,
     CooldownActive,
     SymbolInventoryCap,
@@ -243,6 +247,8 @@ struct SymbolStrategyState {
     ent_net_units: f64,
     /// Lighter 对冲腿已成交净仓（张数，正常完全对冲时 `ent_net_units + lt_net_units == 0`）
     lt_net_units: f64,
+    /// 启动对账参考价格（尚未收到首帧 WS BBO 前也能准确核算既有未对冲敞口 USD）
+    bootstrap_ref_px: f64,
 }
 
 /// 全局多标的策略与风控状态机（纯内存无 IO，方便确定性回放与单测）
@@ -274,6 +280,7 @@ impl SniperStrategyEngine {
                     growth_mode_enabled: false,
                     ent_net_units: 0.0,
                     lt_net_units: 0.0,
+                    bootstrap_ref_px: 0.0,
                 },
             );
         }
@@ -328,6 +335,29 @@ impl SniperStrategyEngine {
         }
     }
 
+    /// 用双所权威账户快照覆盖对齐某标的当前真实净仓（用于启动期恢复或异常对账）
+    pub fn set_authoritative_positions(
+        &mut self,
+        entropy_coin: &str,
+        ent_signed_units: f64,
+        lt_signed_units: f64,
+        ref_px: f64,
+    ) {
+        if let Some(st) = self.symbols.get_mut(entropy_coin) {
+            st.ent_net_units = ent_signed_units;
+            st.lt_net_units = lt_signed_units;
+            if ref_px.is_finite() && ref_px > 0.0 {
+                st.bootstrap_ref_px = ref_px;
+            }
+        }
+    }
+
+    pub fn symbol_positions(&self, entropy_coin: &str) -> Option<(f64, f64)> {
+        self.symbols
+            .get(entropy_coin)
+            .map(|s| (s.ent_net_units, s.lt_net_units))
+    }
+
     pub fn total_unhedged_usd(&self) -> f64 {
         self.symbols
             .values()
@@ -337,7 +367,7 @@ impl SniperStrategyEngine {
                 } else if s.ent_bbo.is_valid() {
                     s.ent_bbo.mid_px()
                 } else {
-                    0.0
+                    s.bootstrap_ref_px
                 };
                 (s.ent_net_units + s.lt_net_units).abs() * px
             })
@@ -350,12 +380,30 @@ impl SniperStrategyEngine {
             .map(|s| {
                 let px = if s.lt_bbo.is_valid() {
                     s.lt_bbo.mid_px()
+                } else if s.ent_bbo.is_valid() {
+                    s.ent_bbo.mid_px()
                 } else {
-                    0.0
+                    s.bootstrap_ref_px
                 };
                 s.ent_net_units.abs() * px
             })
             .sum()
+    }
+
+        // 仅更新双所盘口、EMA 与 1s 收益率状态（用于阻塞下单返回后快速排空积压 WS 帧而不误触发陈旧信号）
+    pub fn ingest_lighter_bbo_passive(&mut self, entropy_coin: &str, bbo: VenueBbo) {
+        let Some(st) = self.symbols.get_mut(entropy_coin) else {
+            return;
+        };
+        if !bbo.is_valid() {
+            return;
+        }
+        st.lt_bbo = bbo;
+        let lt_mid = bbo.mid_px();
+        st.latest_ret_1s_bps = st.ret_1s.update(bbo.ts_ms, lt_mid);
+        if st.ent_bbo.is_valid() {
+            let _ = st.basis.update(bbo.ts_ms, lt_mid, st.ent_bbo.mid_px());
+        }
     }
 
     /// 更新 Entropy BBO：若挂单价已变化则自动解除对应方向的单价位去重锁
@@ -439,28 +487,63 @@ impl SniperStrategyEngine {
         }
 
         let adj_fair = basis_snap.basis_adjusted_fair_px;
+        let basis_mult = 1.0 - basis_snap.ema_basis_bps / 10_000.0;
+        let adj_lt_bid = (bbo.bid_px * basis_mult).max(1e-9);
+        let adj_lt_ask = (bbo.ask_px * basis_mult).max(1e-9);
         let ret_1s = st.latest_ret_1s_bps;
 
-        // 计算剥离常驻基差后的买卖残差边际（bps）
+        // 1) 中枢残差边际（bps）
         let res_buy_edge_bps = ((adj_fair - st.ent_bbo.ask_px) / adj_fair) * 10_000.0;
         let res_sell_edge_bps = ((st.ent_bbo.bid_px - adj_fair) / adj_fair) * 10_000.0;
+        // 2) 剥离基差后的真实跨所对冲盘口可执行触价边际（扣除 Lighter 自身半点差！根治 MU 宽点差伪信号与 NVDA Sell 318x 虚发）
+        let exec_buy_edge_bps = ((adj_lt_bid - st.ent_bbo.ask_px) / adj_lt_bid) * 10_000.0;
+        let exec_sell_edge_bps = ((st.ent_bbo.bid_px - adj_lt_ask) / adj_lt_ask) * 10_000.0;
 
-        // 决定候选方向：严格要求顺向 1s 收益率（买 >= +4 bps，卖 <= -4 bps）
+        // 决定候选方向：严格要求顺向 1s 收益率 + 中枢残差达标 + 对冲真实触价边际达标 + 顶档挂单厚度 >= $25
         let candidate = if ret_1s >= self.cfg.min_signed_ret_1s_bps {
             if res_buy_edge_bps < self.cfg.min_res_edge_bps {
                 return Err(RejectReason::InsufficientResidualEdge);
             }
-            Some((Side::Buy, st.ent_bbo.ask_px, bbo.bid_px, res_buy_edge_bps))
+            if exec_buy_edge_bps < self.cfg.min_exec_touch_edge_bps {
+                return Err(RejectReason::InsufficientExecutableTouchEdge);
+            }
+            if st.ent_bbo.ask_sz > 0.0
+                && st.ent_bbo.ask_sz * st.ent_bbo.ask_px < self.cfg.min_ent_touch_notional_usd
+            {
+                return Err(RejectReason::InsufficientTopLiquidity);
+            }
+            Some((
+                Side::Buy,
+                st.ent_bbo.ask_px,
+                bbo.bid_px,
+                res_buy_edge_bps,
+                exec_buy_edge_bps,
+            ))
         } else if ret_1s <= -self.cfg.min_signed_ret_1s_bps {
             if res_sell_edge_bps < self.cfg.min_res_edge_bps {
                 return Err(RejectReason::InsufficientResidualEdge);
             }
-            Some((Side::Sell, st.ent_bbo.bid_px, bbo.ask_px, res_sell_edge_bps))
+            if exec_sell_edge_bps < self.cfg.min_exec_touch_edge_bps {
+                return Err(RejectReason::InsufficientExecutableTouchEdge);
+            }
+            if st.ent_bbo.bid_sz > 0.0
+                && st.ent_bbo.bid_sz * st.ent_bbo.bid_px < self.cfg.min_ent_touch_notional_usd
+            {
+                return Err(RejectReason::InsufficientTopLiquidity);
+            }
+            Some((
+                Side::Sell,
+                st.ent_bbo.bid_px,
+                bbo.ask_px,
+                res_sell_edge_bps,
+                exec_sell_edge_bps,
+            ))
         } else {
             None
         };
 
-        let Some((side, trigger_px, hedge_touch_px, res_edge_bps)) = candidate else {
+        let Some((side, trigger_px, hedge_touch_px, res_edge_bps, exec_touch_edge_bps)) = candidate
+        else {
             return Err(RejectReason::InsufficientMomentum);
         };
 
@@ -506,8 +589,12 @@ impl SniperStrategyEngine {
             return Err(RejectReason::TotalGrossExposureCap);
         }
 
-        // 通过全部门控：上锁并生成狙击意图
-        let slip_mult = self.cfg.ent_ioc_slip_bps.max(0.0) / 10_000.0;
+        // 通过全部门控：上锁并按富余边际动态分配吃单保护滑点（修复 NVDA $0.01 Tick = 0.76 bps 下固定 0.5 bps 被取整为 0 Tick 的问题）
+        let min_slip = self.cfg.ent_ioc_slip_bps.max(0.0);
+        let max_slip = self.cfg.max_ent_ioc_slip_bps.max(min_slip);
+        let surplus_edge_bps = (exec_touch_edge_bps - self.cfg.min_exec_touch_edge_bps).max(0.0);
+        let dyn_slip_bps = (min_slip + surplus_edge_bps).clamp(min_slip, max_slip);
+        let slip_mult = dyn_slip_bps / 10_000.0;
         let ent_ioc_limit_px = match side {
             Side::Buy => {
                 st.locked_ent_ask_key = Some(trigger_key);
@@ -534,6 +621,7 @@ impl SniperStrategyEngine {
             lighter_hedge_touch_px: hedge_touch_px,
             ema_basis_bps: basis_snap.ema_basis_bps,
             res_edge_bps,
+            exec_touch_edge_bps,
             signed_ret_1s_bps: ret_1s,
             ent_bbo_age_ms: ent_age_ms,
         })
@@ -634,6 +722,62 @@ mod tests {
             eng.on_lighter_bbo("io:NVDA", mk_bbo(t_cap, 100.180, 100.200))
                 .unwrap_err(),
             RejectReason::SymbolInventoryCap
+        );
+    }
+
+    #[test]
+    fn blocks_wide_lighter_spread_false_edge_thin_dust_and_startup_unhedged_inventory() {
+        let mut cfg = LiveSniperConfig::default();
+        cfg.rth_only = false;
+        cfg.moc_halt_before_close_mins = 0;
+        cfg.moc_halt_after_close_mins = 0;
+
+        let mut eng = SniperStrategyEngine::new(cfg);
+        eng.set_growth_mode("io:MU", true);
+        eng.set_growth_mode("io:NVDA", true);
+
+        let t0 = 1_700_000_000_000_u64;
+        eng.on_entropy_bbo("io:MU", mk_bbo(t0, 678.00, 678.46));
+        let _ = eng.on_lighter_bbo("io:MU", mk_bbo(t0, 678.10, 678.36));
+        let t_warm = t0 + 61_000;
+        eng.on_entropy_bbo("io:MU", mk_bbo(t_warm, 678.00, 678.46));
+        let _ = eng.on_lighter_bbo("io:MU", mk_bbo(t_warm, 678.10, 678.36));
+
+        // 1. 复现昨晚 22:50:12 MU 伪信号：Lighter 卖一跳高拉动 mid 产生 >6.0 bps 中枢残差，
+        // 但真实对冲买一仅 678.65（较 ent_ask 678.46 仅 +2.80 bps < 4.8 bps 费后门槛）-> 必须拦截！
+        let t_fake = t_warm + 500;
+        assert_eq!(
+            eng.on_lighter_bbo("io:MU", mk_bbo(t_fake, 678.65, 679.25))
+                .unwrap_err(),
+            RejectReason::InsufficientExecutableTouchEdge
+        );
+
+        // 2. 顶档只有 $12 残渣挂单 (< $25 min_ent_touch_notional_usd) -> 必须拦截防触发 <$10 Lighter 拒单！
+        let t_thin = t_fake + 2_500;
+        eng.on_entropy_bbo(
+            "io:MU",
+            VenueBbo {
+                bid_px: 678.00,
+                bid_sz: 5.0,
+                ask_px: 678.46,
+                ask_sz: 0.015, // ~$10.17 < $25
+                ts_ms: t_thin,
+            },
+        );
+        let _ = eng.on_lighter_bbo("io:MU", mk_bbo(t_thin - 1_100, 678.10, 678.36));
+        assert_eq!(
+            eng.on_lighter_bbo("io:MU", mk_bbo(t_thin, 679.00, 679.20))
+                .unwrap_err(),
+            RejectReason::InsufficientTopLiquidity
+        );
+
+        // 3. 启动对账发现 +1.516 io:NVDA 裸多仓 (~$195 > $25 max_unhedged_usd) -> 即使尚未收到 WS 行情也立即锁死新开仓！
+        eng.set_authoritative_positions("io:NVDA", 1.516, 0.0, 128.81);
+        assert!(eng.total_unhedged_usd() > 190.0);
+        assert_eq!(
+            eng.on_lighter_bbo("io:MU", mk_bbo(t_thin + 500, 679.00, 679.20))
+                .unwrap_err(),
+            RejectReason::UnhedgedExposureActive
         );
     }
 }

@@ -472,6 +472,81 @@ pub struct HlFeeProbeReport {
     pub growth_mode_meta: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct HlHip3PositionEntry {
+    pub coin: String,
+    pub signed_szi: f64,
+    pub entry_px: f64,
+    pub position_value_usd: f64,
+    pub unrealized_pnl_usd: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HlHip3AccountSnapshot {
+    pub account_value_usd: f64,
+    pub withdrawable_usd: f64,
+    pub positions: HashMap<String, HlHip3PositionEntry>,
+}
+
+impl HlHip3AccountSnapshot {
+    pub fn signed_position(&self, coin: &str) -> f64 {
+        self.positions
+            .get(coin.trim())
+            .map(|p| p.signed_szi)
+            .unwrap_or(0.0)
+    }
+}
+
+pub fn parse_hl_clearinghouse_state(raw: &Value, dex_name: &str) -> Result<HlHip3AccountSnapshot> {
+    ensure!(
+        raw.is_object(),
+        "Hyperliquid clearinghouseState response is not a JSON object"
+    );
+    let account_value_usd = parse_str_or_num(raw.pointer("/marginSummary/accountValue"))
+        .or_else(|| parse_str_or_num(raw.pointer("/crossMarginSummary/accountValue")))
+        .unwrap_or(0.0);
+    let withdrawable_usd = parse_str_or_num(raw.get("withdrawable")).unwrap_or(0.0);
+    let prefix = format!("{dex_name}:");
+    let mut positions = HashMap::new();
+
+    if let Some(arr) = raw.get("assetPositions").and_then(Value::as_array) {
+        for item in arr {
+            let pos = item.get("position").unwrap_or(item);
+            let Some(raw_coin) = pos.get("coin").and_then(Value::as_str) else {
+                continue;
+            };
+            let coin = if raw_coin.contains(':') {
+                raw_coin.trim().to_string()
+            } else {
+                format!("{prefix}{}", raw_coin.trim())
+            };
+            let signed_szi = parse_str_or_num(pos.get("szi")).unwrap_or(0.0);
+            if signed_szi.abs() < 1e-12 {
+                continue;
+            }
+            let entry_px = parse_str_or_num(pos.get("entryPx")).unwrap_or(0.0);
+            let position_value_usd = parse_str_or_num(pos.get("positionValue")).unwrap_or(0.0);
+            let unrealized_pnl_usd = parse_str_or_num(pos.get("unrealizedPnl")).unwrap_or(0.0);
+            positions.insert(
+                coin.clone(),
+                HlHip3PositionEntry {
+                    coin,
+                    signed_szi,
+                    entry_px,
+                    position_value_usd,
+                    unrealized_pnl_usd,
+                },
+            );
+        }
+    }
+
+    Ok(HlHip3AccountSnapshot {
+        account_value_usd,
+        withdrawable_usd,
+        positions,
+    })
+}
+
 /// Hyperliquid HIP-3 异步执行器（内置单调毫秒 Nonce 与动态 `asset_id` 缓存）
 pub struct HlHip3Executor {
     http: Client,
@@ -716,6 +791,52 @@ impl HlHip3Executor {
             growth_mode_meta: gm,
         })
     }
+
+    /// 拉取 Hyperliquid HIP-3 (`dex="io"`) 权威账户快照与真实持仓（用于启动对账及 `--probe-positions`）
+    pub async fn fetch_hip3_account_snapshot(
+        &self,
+        explicit_user: Option<&str>,
+    ) -> Result<HlHip3AccountSnapshot> {
+        let user_addr = if let Some(u) = explicit_user.filter(|s| !s.trim().is_empty()) {
+            u.trim().to_string()
+        } else if let Some(ref s) = self.signer {
+            s.master_user_address().to_string()
+        } else {
+            env::var("HL_ACCOUNT_ADDRESS")
+                .or_else(|_| env::var("HYPERLIQUID_ACCOUNT_ADDRESS"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    // DRY_RUN 或只读查仓若仅配了私钥未配显式地址，按私钥推导主地址（绝不打印私钥）
+                    env::var("HL_PRIVATE_KEY")
+                        .or_else(|_| env::var("HYPERLIQUID_PRIVATE_KEY"))
+                        .ok()
+                        .and_then(|pk| HlL1Signer::from_hex_key(&pk, None, None, true).ok())
+                        .map(|s| s.master_user_address().to_string())
+                })
+                .context(
+                    "missing Hyperliquid user address (set HL_ACCOUNT_ADDRESS or HL_PRIVATE_KEY)",
+                )?
+        };
+
+        let info_url = format!("{}/info", self.rest_base);
+        let raw: Value = self
+            .http
+            .post(&info_url)
+            .json(&json!({
+                "type": "clearinghouseState",
+                "user": user_addr,
+                "dex": self.dex_name,
+            }))
+            .send()
+            .await
+            .context("POST /info clearinghouseState(dex) failed")?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        parse_hl_clearinghouse_state(&raw, &self.dex_name)
+    }
 }
 
 pub fn parse_hl_order_response(raw: &Value, rtt_ms: f64) -> Result<HlIocFillResult> {
@@ -885,5 +1006,40 @@ mod tests {
         let pub_pt = recovered.to_encoded_point(false);
         let rec_addr = format!("0x{}", hex::encode(&keccak256(&pub_pt.as_bytes()[1..65])[12..32]));
         assert_eq!(rec_addr, signer.signer_address());
+    }
+
+    #[test]
+    fn parses_hip3_clearinghouse_state_positions() {
+        let raw = json!({
+            "marginSummary": { "accountValue": "210.45" },
+            "withdrawable": "155.12",
+            "assetPositions": [
+                {
+                    "type": "oneWay",
+                    "position": {
+                        "coin": "io:NVDA",
+                        "szi": "1.516",
+                        "entryPx": "131.68",
+                        "positionValue": "195.28",
+                        "unrealizedPnl": "-4.35"
+                    }
+                },
+                {
+                    "type": "oneWay",
+                    "position": {
+                        "coin": "MU",
+                        "szi": "0.169",
+                        "entryPx": "673.40",
+                        "positionValue": "110.30",
+                        "unrealizedPnl": "-3.50"
+                    }
+                }
+            ]
+        });
+        let snap = parse_hl_clearinghouse_state(&raw, "io").unwrap();
+        assert!((snap.account_value_usd - 210.45).abs() < 1e-6);
+        assert!((snap.signed_position("io:NVDA") - 1.516).abs() < 1e-8);
+        assert!((snap.signed_position("io:MU") - 0.169).abs() < 1e-8);
+        assert!((snap.signed_position("io:INTC") - 0.0).abs() < 1e-8);
     }
 }
