@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(cfg.exchange.lighter_ref_symbol, "US500");
         assert!(!cfg.quote.allow_improve_bbo_in_normal);
         assert!((cfg.quote.level_notional_usd - 140.0).abs() < 1e-9);
-        assert!((cfg.quote.price_hysteresis_bps - 0.08).abs() < 1e-9);
+        assert!((cfg.quote.price_hysteresis_bps - 0.10).abs() < 1e-9);
         assert!((cfg.inventory.hard_cap_usd - 450.0).abs() < 1e-9);
         assert!((cfg.inventory.hard_cap_buffer_ratio - 1.15).abs() < 1e-9);
         assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);

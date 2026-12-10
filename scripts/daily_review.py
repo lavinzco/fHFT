@@ -203,6 +203,7 @@ def match_start_end_snapshots(
 def parse_live_logs(log_paths: List[Path], start_ts: datetime, end_ts: datetime) -> Tuple[Dict[str, int], List[Tuple[datetime, Dict[str, float]]]]:
     counts = {
         "one_sided_cancel_count": 0,
+        "event_fast_cancel_count": 0,
         "lighter_ws_reconnect_count": 0,
         "bulk_ws_reconnect_count": 0,
         "quote_throttled_count": 0,
@@ -231,6 +232,13 @@ def parse_live_logs(log_paths: List[Path], start_ts: datetime, end_ts: datetime)
 
                 if "triggering one-sided REST toxicity cancel" in s:
                     counts["one_sided_cancel_count"] += 1
+                if (
+                    "event_naked_" in s
+                    or "event_trade_sweep_" in s
+                    or "event_extreme_obi_" in s
+                    or "event_vol_jump_fast_cancel" in s
+                ):
+                    counts["event_fast_cancel_count"] += 1
                 if "Lighter ref WS" in s and (
                     "disconnected" in s
                     or "closed" in s
@@ -259,6 +267,234 @@ def parse_live_logs(log_paths: List[Path], start_ts: datetime, end_ts: datetime)
     return counts, log_snaps
 
 
+def _fmt_bps(vals: List[float]) -> str:
+    return f"{statistics.mean(vals):+.3f}" if vals else "   n/a"
+
+
+def _summarize_fill_bucket(
+    bucket_fills: List[dict],
+    markout_by_trade: Dict[str, Dict[int, float]],
+) -> str:
+    n = len(bucket_fills)
+    notional = sum(float(f["price"]) * abs(float(f["size"])) for f in bucket_fills)
+    scs = [float(f["spread_capture_bps"]) for f in bucket_fills if f.get("spread_capture_bps") is not None]
+    qscs = [
+        float(f["quote_spread_capture_bps"])
+        for f in bucket_fills
+        if f.get("quote_spread_capture_bps") is not None
+    ]
+    m1s: List[float] = []
+    m5s: List[float] = []
+    m30s: List[float] = []
+    pnl30_usd = 0.0
+    for f in bucket_fills:
+        tid = str(f.get("trade_id") or "")
+        mo = markout_by_trade.get(tid, {})
+        if 1 in mo:
+            m1s.append(mo[1])
+        if 5 in mo:
+            m5s.append(mo[5])
+        if 30 in mo:
+            m30s.append(mo[30])
+            pnl30_usd += float(f["price"]) * abs(float(f["size"])) * mo[30] / 10_000.0
+    return (
+        f"N={n:<4} Vol=${notional:<9.2f} "
+        f"SC={_fmt_bps(scs)} QSC={_fmt_bps(qscs)} "
+        f"M1={_fmt_bps(m1s)} M5={_fmt_bps(m5s)} M30={_fmt_bps(m30s)} "
+        f"PnL30=${pnl30_usd:+.3f}"
+    )
+
+
+def format_microstructure_attribution(
+    fills: List[dict],
+    markout_by_trade: Dict[str, Dict[int, float]],
+) -> List[str]:
+    """Phase 1 8 维微观结构 Markout 归因分桶表（自动兼容旧日志，无新字段时安静跳过）"""
+    if not fills:
+        return []
+
+    def _dir(f: dict) -> float:
+        return 1.0 if f.get("is_buy") else -1.0
+
+    sections: List[Tuple[str, List[Tuple[str, List[dict]]]]] = []
+
+    role_fills = [f for f in fills if f.get("is_reducing") is not None]
+    if role_fills:
+        sections.append(
+            (
+                "Position Role (Entry vs Exit)",
+                [
+                    ("Entry (Increasing)", [f for f in role_fills if not f["is_reducing"]]),
+                    ("Exit (Reducing)", [f for f in role_fills if f["is_reducing"]]),
+                ],
+            )
+        )
+
+    jump_fills = [f for f in fills if f.get("was_1tick_improved") is not None]
+    if jump_fills:
+        sections.append(
+            (
+                "1-Tick Queue Jump",
+                [
+                    ("1-Tick Improved", [f for f in jump_fills if f["was_1tick_improved"]]),
+                    ("Normal BBO", [f for f in jump_fills if not f["was_1tick_improved"]]),
+                ],
+            )
+        )
+
+    age_fills = [f for f in fills if f.get("order_age_ms") is not None]
+    if age_fills:
+        sections.append(
+            (
+                "Order Resting Age",
+                [
+                    ("Age < 2s", [f for f in age_fills if float(f["order_age_ms"]) < 2000.0]),
+                    (
+                        "Age 2s-15s",
+                        [f for f in age_fills if 2000.0 <= float(f["order_age_ms"]) < 15000.0],
+                    ),
+                    ("Age >= 15s", [f for f in age_fills if float(f["order_age_ms"]) >= 15000.0]),
+                ],
+            )
+        )
+
+    res_fills = [f for f in fills if f.get("ref_residual_bps") is not None]
+    if res_fills:
+        sections.append(
+            (
+                "Lighter Residual (Signed: <0 Adverse)",
+                [
+                    (
+                        "Adverse (< -0.35 bps)",
+                        [f for f in res_fills if _dir(f) * float(f["ref_residual_bps"]) < -0.35],
+                    ),
+                    (
+                        "Neutral [-0.35,+0.35]",
+                        [
+                            f
+                            for f in res_fills
+                            if -0.35 <= _dir(f) * float(f["ref_residual_bps"]) <= 0.35
+                        ],
+                    ),
+                    (
+                        "Favorable (> +0.35)",
+                        [f for f in res_fills if _dir(f) * float(f["ref_residual_bps"]) > 0.35],
+                    ),
+                ],
+            )
+        )
+
+    l200_fills = [f for f in fills if f.get("lighter_200ms_ret_bps") is not None]
+    if l200_fills:
+        sections.append(
+            (
+                "Lighter 200ms Ret (Signed: <0 Adverse)",
+                [
+                    (
+                        "Adverse (< -0.50 bps)",
+                        [
+                            f
+                            for f in l200_fills
+                            if _dir(f) * float(f["lighter_200ms_ret_bps"]) < -0.50
+                        ],
+                    ),
+                    (
+                        "Quiet [-0.50, +0.50]",
+                        [
+                            f
+                            for f in l200_fills
+                            if -0.50 <= _dir(f) * float(f["lighter_200ms_ret_bps"]) <= 0.50
+                        ],
+                    ),
+                    (
+                        "Favorable (> +0.50)",
+                        [
+                            f
+                            for f in l200_fills
+                            if _dir(f) * float(f["lighter_200ms_ret_bps"]) > 0.50
+                        ],
+                    ),
+                ],
+            )
+        )
+
+    obi_fills = [f for f in fills if f.get("weighted_obi") is not None]
+    if obi_fills:
+        sections.append(
+            (
+                "Weighted OBI (Signed: <0 Adverse)",
+                [
+                    (
+                        "Adverse (< -0.40)",
+                        [f for f in obi_fills if _dir(f) * float(f["weighted_obi"]) < -0.40],
+                    ),
+                    (
+                        "Neutral [-0.40,+0.40]",
+                        [
+                            f
+                            for f in obi_fills
+                            if -0.40 <= _dir(f) * float(f["weighted_obi"]) <= 0.40
+                        ],
+                    ),
+                    (
+                        "Favorable (> +0.40)",
+                        [f for f in obi_fills if _dir(f) * float(f["weighted_obi"]) > 0.40],
+                    ),
+                ],
+            )
+        )
+
+    l1_fills = [f for f in fills if f.get("l1_ext_notional_usd") is not None]
+    if l1_fills:
+        sections.append(
+            (
+                "L1 External Depth (Filled Side)",
+                [
+                    (
+                        "Thin (< $25k)",
+                        [f for f in l1_fills if float(f["l1_ext_notional_usd"]) < 25_000.0],
+                    ),
+                    (
+                        "Mid ($25k-$100k)",
+                        [
+                            f
+                            for f in l1_fills
+                            if 25_000.0 <= float(f["l1_ext_notional_usd"]) < 100_000.0
+                        ],
+                    ),
+                    (
+                        "Deep (>= $100k)",
+                        [f for f in l1_fills if float(f["l1_ext_notional_usd"]) >= 100_000.0],
+                    ),
+                ],
+            )
+        )
+
+    thr_fills = [f for f in fills if f.get("throttled_recently") is not None]
+    if thr_fills:
+        sections.append(
+            (
+                "Token-Bucket Throttle Window (<=2s)",
+                [
+                    ("Throttled (<=2s)", [f for f in thr_fills if f["throttled_recently"]]),
+                    ("Unthrottled", [f for f in thr_fills if not f["throttled_recently"]]),
+                ],
+            )
+        )
+
+    if not sections:
+        return []
+
+    out = ["", "--- Microstructure Markout Attribution (Phase 1) ---"]
+    for title, buckets in sections:
+        out.append(f"  [{title}]")
+        for label, bf in buckets:
+            if not bf:
+                continue
+            out.append(f"    {label:<24} {_summarize_fill_bucket(bf, markout_by_trade)}")
+    return out
+
+
 def review_day(
     ledger_dir: Path,
     report_date: str,
@@ -274,6 +510,7 @@ def review_day(
 
     fills: List[dict] = []
     markouts: Dict[int, List[float]] = {1: [], 5: [], 30: []}
+    markout_by_trade: Dict[str, Dict[int, float]] = defaultdict(dict)
     rtts_p50: List[float] = []
     rtts_p99: List[float] = []
     snapshots: List[Tuple[datetime, Dict[str, float]]] = []
@@ -294,7 +531,11 @@ def review_day(
                 elif kind == "Markout":
                     h = int(ev.get("horizon_secs") or 0)
                     if h in markouts and ev.get("markout_bps") is not None:
-                        markouts[h].append(float(ev["markout_bps"]))
+                        val = float(ev["markout_bps"])
+                        markouts[h].append(val)
+                        tid = str(ev.get("trade_id") or "")
+                        if tid:
+                            markout_by_trade[tid][h] = val
                 elif kind == "LatencySnapshot":
                     if ev.get("p50_ms") is not None:
                         rtts_p50.append(float(ev["p50_ms"]))
@@ -382,7 +623,7 @@ def review_day(
         f"SC (fill/quote): {row['mean_sc_bps']} / {row['mean_quote_sc_bps'] or 'n/a'} bps | Markout 1s/5s/30s: {row['markout_1s_bps'] or 'n/a'} / {row['markout_5s_bps'] or 'n/a'} / {row['markout_30s_bps'] or 'n/a'} bps",
         f"Equity Δ: {row['margin_delta_usd'] or 'n/a'} USD (start={row['start_margin_usd'] or 'n/a'} -> end={row['end_margin_usd'] or 'n/a'})",
         f"Attribution Δ: realized={row['realized_pnl_delta_usd'] or 'n/a'} | unrealized={row['unrealized_pnl_delta_usd'] or 'n/a'} | fees={row['fees_delta_usd'] or 'n/a'} | funding={row['funding_delta_usd'] or 'n/a'} | est_rebate=+${row['est_rebate_usd']}",
-        f"Guards: one_sided_cancel={log_counts['one_sided_cancel_count']} | lighter_ws_reconnect={log_counts['lighter_ws_reconnect_count']} | bulk_ws_reconnect={log_counts['bulk_ws_reconnect_count']} | quote_throttled={log_counts['quote_throttled_count']}",
+        f"Guards: one_sided_cancel={log_counts['one_sided_cancel_count']} (event_fast={log_counts['event_fast_cancel_count']}) | lighter_ws_reconnect={log_counts['lighter_ws_reconnect_count']} | bulk_ws_reconnect={log_counts['bulk_ws_reconnect_count']} | quote_throttled={log_counts['quote_throttled_count']}",
         "",
         "--- Session Breakdown (America/New_York DST-aware) ---",
     ]
@@ -390,9 +631,9 @@ def review_day(
         bf = by_session.get(b, [])
         if not bf:
             continue
-        bvol = sum(float(x["price"]) * abs(float(x["size"])) for x in bf)
-        bsc = statistics.mean(float(x["spread_capture_bps"]) for x in bf)
-        lines.append(f"  {b:<30} fills={len(bf):<4} vol=${bvol:<9.2f} mean_sc={bsc:+.3f} bps")
+        lines.append(f"  {b:<30} {_summarize_fill_bucket(bf, markout_by_trade)}")
+
+    lines.extend(format_microstructure_attribution(fills, markout_by_trade))
 
     return row, "\n".join(lines) + "\n"
 
@@ -429,6 +670,7 @@ def _run_self_test() -> None:
                         {
                             "event": "Fill",
                             "ts_utc": "2026-12-08T05:21:52Z",
+                            "trade_id": "t_phase1_1",
                             "is_buy": True,
                             "maker": True,
                             "price": 7243.821,
@@ -436,6 +678,26 @@ def _run_self_test() -> None:
                             "spread_capture_bps": 0.279,
                             "quote_spread_capture_bps": 0.285,
                             "est_rebate_usd": 0.003,
+                            "ref_residual_bps": -0.65,
+                            "lighter_200ms_ret_bps": -0.80,
+                            "lighter_1000ms_ret_bps": -1.10,
+                            "weighted_obi": -0.55,
+                            "l1_ext_notional_usd": 18500.0,
+                            "order_age_ms": 4200,
+                            "is_reducing": False,
+                            "was_1tick_improved": False,
+                            "throttled_recently": True,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "Markout",
+                            "ts_utc": "2026-12-08T05:22:22Z",
+                            "trade_id": "t_phase1_1",
+                            "horizon_secs": 30,
+                            "fill_px": 7243.821,
+                            "ref_mid": 7242.90,
+                            "markout_bps": -1.271,
                         }
                     ),
                     json.dumps(
@@ -473,8 +735,12 @@ def _run_self_test() -> None:
         assert row["quote_throttled_count"] == 1
         assert abs(float(str(row["margin_delta_usd"])) - (-0.141876)) < 1e-6
         assert "Overnight/Asia-EU" in txt
+        assert "Microstructure Markout Attribution (Phase 1)" in txt
+        assert "Entry (Increasing)" in txt
+        assert "Throttled (<=2s)" in txt
+        assert "Thin (< $25k)" in txt
 
-    print("[SELF-TEST PASS] daily_review.py DST buckets, idempotent CSV upsert, and snapshot Δ attribution verified")
+    print("[SELF-TEST PASS] daily_review.py DST buckets, idempotent CSV upsert, snapshot Δ, and Phase 1 attribution verified")
 
 
 def main() -> int:

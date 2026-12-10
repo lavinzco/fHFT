@@ -481,6 +481,8 @@ pub struct LighterMomentumState {
     pub pause_ask: bool,
     pub extra_bid_edge_bps: f64,
     pub extra_ask_edge_bps: f64,
+    pub fast_move_bps: f64,
+    pub slow_move_bps: f64,
     pub bid_cancel_reason: &'static str,
     pub ask_cancel_reason: &'static str,
 }
@@ -494,6 +496,8 @@ impl Default for LighterMomentumState {
             pause_ask: false,
             extra_bid_edge_bps: 0.0,
             extra_ask_edge_bps: 0.0,
+            fast_move_bps: 0.0,
+            slow_move_bps: 0.0,
             bid_cancel_reason: "lighter_fast_window",
             ask_cancel_reason: "lighter_fast_window",
         }
@@ -631,6 +635,8 @@ impl LighterMomentumGuard {
             pause_bid: want_cancel_bid,
             extra_bid_edge_bps: extra_bid,
             extra_ask_edge_bps: extra_ask,
+            fast_move_bps: fast,
+            slow_move_bps: slow,
             bid_cancel_reason: if fast_dn {
                 "lighter_fast_window"
             } else {

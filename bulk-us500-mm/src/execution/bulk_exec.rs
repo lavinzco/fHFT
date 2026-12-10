@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 
 const MAX_RECENT_QUOTE_MIDS: usize = 1024;
 
+#[derive(Debug, Clone, Copy)]
+pub struct OrderQuoteMeta {
+    pub mid_at_quote: Option<f64>,
+    pub placed_at: Instant,
+    pub was_1tick_improved: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveOrder {
     pub oid: String,
@@ -40,12 +47,17 @@ impl TokenBucket {
         }
     }
 
-    pub fn try_acquire(&mut self, cost: f64) -> bool {
+    pub fn available_tokens(&mut self) -> f64 {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
         self.last = now;
-        if self.tokens >= cost {
+        self.tokens
+    }
+
+    pub fn try_acquire(&mut self, cost: f64) -> bool {
+        let avail = self.available_tokens();
+        if avail >= cost {
             self.tokens -= cost;
             true
         } else {
@@ -141,8 +153,9 @@ pub struct BulkExecutor {
     quote_bucket: TokenBucket,
     cancel_bucket: TokenBucket,
     pub live_orders: HashMap<String, LiveOrder>,
-    /// 有界 ring：最近 1024 笔本引擎订单的 mid_at_quote，防止 orderUpdate:filled 先于 fill 到达导致缺失
+    /// 有界 ring：最近 1024 笔本引擎订单的 mid_at_quote 与归因元数据（placed_at / was_1tick_improved）
     recent_quote_mids: HashMap<String, f64>,
+    recent_order_meta: HashMap<String, OrderQuoteMeta>,
     recent_quote_mid_order: VecDeque<String>,
     /// 挂单状态是否未与交易所同步（为 true 时禁止发送新的普通报价，仅允许 cancel_all 与 REST 对账）
     orders_unsynced: bool,
@@ -178,6 +191,7 @@ impl BulkExecutor {
             ),
             live_orders: HashMap::new(),
             recent_quote_mids: HashMap::with_capacity(MAX_RECENT_QUOTE_MIDS),
+            recent_order_meta: HashMap::with_capacity(MAX_RECENT_QUOTE_MIDS),
             recent_quote_mid_order: VecDeque::with_capacity(MAX_RECENT_QUOTE_MIDS),
             orders_unsynced: false,
             unsynced_reason: None,
@@ -221,17 +235,43 @@ impl BulkExecutor {
         !self.orders_unsynced && !self.is_open_order_cap_exceeded()
     }
 
+    pub fn quote_bucket_available_tokens(&mut self) -> f64 {
+        self.quote_bucket.available_tokens()
+    }
+
     pub fn record_quote_mid(&mut self, oid: &str, mid_at_quote: f64) {
-        if oid.is_empty() || !mid_at_quote.is_finite() || mid_at_quote <= 0.0 {
+        self.record_order_meta(oid, Some(mid_at_quote), false, Instant::now());
+    }
+
+    pub fn record_order_meta(
+        &mut self,
+        oid: &str,
+        mid_at_quote: Option<f64>,
+        was_1tick_improved: bool,
+        placed_at: Instant,
+    ) {
+        if oid.is_empty() {
             return;
         }
-        if !self.recent_quote_mids.contains_key(oid) {
+        let valid_mid = mid_at_quote.filter(|m| m.is_finite() && *m > 0.0);
+        if !self.recent_order_meta.contains_key(oid) && !self.recent_quote_mids.contains_key(oid) {
             self.recent_quote_mid_order.push_back(oid.to_string());
         }
-        self.recent_quote_mids.insert(oid.to_string(), mid_at_quote);
+        if let Some(m) = valid_mid {
+            self.recent_quote_mids.insert(oid.to_string(), m);
+        }
+        self.recent_order_meta.insert(
+            oid.to_string(),
+            OrderQuoteMeta {
+                mid_at_quote: valid_mid,
+                placed_at,
+                was_1tick_improved,
+            },
+        );
         while self.recent_quote_mid_order.len() > MAX_RECENT_QUOTE_MIDS {
             if let Some(evicted) = self.recent_quote_mid_order.pop_front() {
                 self.recent_quote_mids.remove(&evicted);
+                self.recent_order_meta.remove(&evicted);
             }
         }
     }
@@ -242,6 +282,11 @@ impl BulkExecutor {
             .get(oid)
             .and_then(|o| o.mid_at_quote)
             .or_else(|| self.recent_quote_mids.get(oid).copied())
+    }
+
+    /// 查询订单报价元数据（报价时中价、下单时间戳、是否 1-tick 抢队单）
+    pub fn order_meta_for_order(&self, oid: &str) -> Option<OrderQuoteMeta> {
+        self.recent_order_meta.get(oid).copied()
     }
 
     /// 启动时动态获取 /exchangeInfo 合约精度，禁止写死 tickSize / stepSize / minNotional
@@ -407,6 +452,29 @@ impl BulkExecutor {
         resp: &OrderResponse,
         raw: &Value,
     ) {
+        self.apply_batch_order_response_with_meta(
+            cancel_oids,
+            new_quotes,
+            mid_at_quote,
+            false,
+            false,
+            resp,
+            raw,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_batch_order_response_with_meta(
+        &mut self,
+        cancel_oids: &[String],
+        new_quotes: &[DesiredQuote],
+        mid_at_quote: Option<f64>,
+        bid_improved_1tick: bool,
+        ask_improved_1tick: bool,
+        resp: &OrderResponse,
+        raw: &Value,
+    ) {
+        let now_placed = Instant::now();
         let summary = summarize_response_redacted(raw);
 
         // 鉴权/协议级错误在 HTTP 200 时也会通过 status == "error" 返回
@@ -486,9 +554,12 @@ impl BulkExecutor {
                             Some(rsz) if rsz.abs() > 0.0 => (!rsz.is_sell(), rsz.abs()),
                             _ => (q.is_buy, q.size),
                         };
-                        if let Some(mq) = mid_at_quote {
-                            self.record_quote_mid(&oid, mq);
-                        }
+                        let improved = if is_buy {
+                            bid_improved_1tick
+                        } else {
+                            ask_improved_1tick
+                        };
+                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
@@ -515,9 +586,12 @@ impl BulkExecutor {
                         } else {
                             (q.is_buy, q.size)
                         };
-                        if let Some(mq) = mid_at_quote {
-                            self.record_quote_mid(&oid, mq);
-                        }
+                        let improved = if is_buy {
+                            bid_improved_1tick
+                        } else {
+                            ask_improved_1tick
+                        };
+                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
@@ -539,9 +613,12 @@ impl BulkExecutor {
                             Some(nsz) if nsz.abs() > 0.0 => (!nsz.is_sell(), nsz.abs()),
                             _ => (q.is_buy, q.size),
                         };
-                        if let Some(mq) = mid_at_quote {
-                            self.record_quote_mid(&oid, mq);
-                        }
+                        let improved = if is_buy {
+                            bid_improved_1tick
+                        } else {
+                            ask_improved_1tick
+                        };
+                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
@@ -559,9 +636,12 @@ impl BulkExecutor {
                         unexpected_or_missing_oid = true;
                     } else {
                         live_parsed += 1;
-                        if let Some(mq) = mid_at_quote {
-                            self.record_quote_mid(&oid, mq);
-                        }
+                        let improved = if q.is_buy {
+                            bid_improved_1tick
+                        } else {
+                            ask_improved_1tick
+                        };
+                        self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
@@ -603,9 +683,12 @@ impl BulkExecutor {
                     tracing::warn!(%oid, ?reason, "order rejected by exchange");
                 }
                 OrderActionStatus::Filled { oid, .. } => {
-                    if let Some(mq) = mid_at_quote {
-                        self.record_quote_mid(&oid, mq);
-                    }
+                    let improved = if q.is_buy {
+                        bid_improved_1tick
+                    } else {
+                        ask_improved_1tick
+                    };
+                    self.record_order_meta(&oid, mid_at_quote, improved, now_placed);
                     known_non_resting += 1;
                     tracing::debug!(%oid, "order filled immediately");
                 }
@@ -642,13 +725,35 @@ impl BulkExecutor {
         }
     }
 
-    /// 带报价瞬时中价的批量改单（消耗 quote_bucket；未同步/超上限时拒绝发新单，绝不挤占撤单桶）
+    /// 带报价瞬时中价与 1-tick 元数据的批量改单：
+    /// - 纯撤单批次（`new_quotes.is_empty()`）自动走专享 `cancel_bucket`，绝不被 `quote_bucket` 限流卡死！
+    /// - 含新报价批次走 `quote_bucket`；未同步/超上限时拒绝发新单。
     pub async fn execute_batch_quote_with_mid(
         &mut self,
         cancel_oids: Vec<String>,
         new_quotes: Vec<DesiredQuote>,
         allow_alo_slide: bool,
         mid_at_quote: Option<f64>,
+    ) -> Result<Option<(OrderResponse, Value, f64)>> {
+        self.execute_batch_quote_with_meta(
+            cancel_oids,
+            new_quotes,
+            allow_alo_slide,
+            mid_at_quote,
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub async fn execute_batch_quote_with_meta(
+        &mut self,
+        cancel_oids: Vec<String>,
+        new_quotes: Vec<DesiredQuote>,
+        allow_alo_slide: bool,
+        mid_at_quote: Option<f64>,
+        bid_improved_1tick: bool,
+        ask_improved_1tick: bool,
     ) -> Result<Option<(OrderResponse, Value, f64)>> {
         if !new_quotes.is_empty() && !self.can_submit_new_quotes() {
             tracing::warn!(
@@ -678,7 +783,16 @@ impl BulkExecutor {
         if action_cost == 0.0 {
             return Ok(None);
         }
-        if !self.quote_bucket.try_acquire(action_cost) {
+        if new_quotes.is_empty() {
+            // 纯防御撤单走专享 cancel_bucket，即使 quote_bucket 耗尽也不卡死撤单！
+            if !self.cancel_bucket.try_acquire(action_cost) {
+                tracing::warn!(
+                    cost = action_cost,
+                    "cancel reserve token bucket throttled pure-cancel batch"
+                );
+                return Ok(None);
+            }
+        } else if !self.quote_bucket.try_acquire(action_cost) {
             tracing::warn!(cost = action_cost, "quote token bucket throttled, skipping cycle");
             return Ok(None);
         }
@@ -701,10 +815,12 @@ impl BulkExecutor {
             }
         };
 
-        self.apply_batch_order_response_with_mid(
+        self.apply_batch_order_response_with_meta(
             &cancel_oids,
             &new_quotes,
             mid_at_quote,
+            bid_improved_1tick,
+            ask_improved_1tick,
             &resp,
             &raw,
         );
@@ -1127,5 +1243,24 @@ mod tests {
         let res = exec.cancel_side_rest(true, "lighter_fast_window").await.unwrap();
         assert!(res.is_none());
         assert!(exec.live_orders.contains_key("ask_only"));
+    }
+
+    #[test]
+    fn order_meta_tracks_1tick_improve_and_placed_at_across_removal() {
+        let mut exec = test_executor(4);
+        let q = sample_quote(true);
+        let raw = json!({
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": { "statuses": [ { "resting": { "oid": "oid_meta_1tick" } } ] }
+            }
+        });
+        let resp: OrderResponse = serde_json::from_value(raw.clone()).unwrap();
+        exec.apply_batch_order_response_with_meta(&[], &[q], Some(7350.25), true, false, &resp, &raw);
+        exec.live_orders.remove("oid_meta_1tick");
+        let meta = exec.order_meta_for_order("oid_meta_1tick").expect("meta retained");
+        assert_eq!(meta.mid_at_quote, Some(7350.25));
+        assert!(meta.was_1tick_improved);
     }
 }

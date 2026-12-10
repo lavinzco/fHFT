@@ -34,10 +34,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use strategy::quote_engine::{
-    compute_quotes_with_defense, HysteresisState, InventoryState, QuoteDefense, QuoteMode,
-    RefBasisState, SideAction,
+    compute_quotes_with_defense, DesiredQuote, HysteresisState, InventoryState, QuoteDefense,
+    QuoteMode, RefBasisState, SideAction,
 };
-use telemetry::ledger::DualLedger;
+use telemetry::ledger::{DualLedger, FillMicroContext};
 use tokio::signal;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -248,6 +248,8 @@ struct QuotePresenceStats {
     cooldown_ticks: u64,
     unsynced_ticks: u64,
     throttled_ticks: u64,
+    event_fast_cancels: u64,
+    degraded_single_side: u64,
 }
 
 impl QuotePresenceStats {
@@ -279,6 +281,8 @@ impl QuotePresenceStats {
             cooldown_ticks = self.cooldown_ticks,
             unsynced_ticks = self.unsynced_ticks,
             throttled_ticks = self.throttled_ticks,
+            event_fast_cancels = self.event_fast_cancels,
+            degraded_single_side = self.degraded_single_side,
             live_orders_now = live_orders,
             net_size,
             notional_usd = (net_size * mid_px).abs(),
@@ -287,6 +291,245 @@ impl QuotePresenceStats {
         );
         *self = Self::default();
     }
+}
+
+/// 传给 WS Fill 处理器的瞬时微观结构快照（用于 Phase 1 8 维 Markout 归因埋点）
+#[derive(Debug, Clone, Copy, Default)]
+struct FillTelemetrySnapshot {
+    ref_basis: RefBasisState,
+    momentum_state: LighterMomentumState,
+    lighter_active: bool,
+    obi_levels: usize,
+    last_throttled_at: Option<Instant>,
+}
+
+/// 0ms WS 事件驱动防御快撤决策
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventDefenseDecision {
+    None,
+    CancelAll(&'static str),
+    CancelSides {
+        cancel_bid: Option<&'static str>,
+        cancel_ask: Option<&'static str>,
+    },
+}
+
+/// 在 BULK WS `l2Delta`/`l2Snapshot`/`trades` 帧到达瞬间（0ms，不再等待 250ms quote_tick）评估紧急防御快撤：
+/// 1. 局部 1s 振幅 >= vol_jump_halt_bps -> 立即全撤；
+/// 2. 挂单因外部买一/卖一撤退而裸露超过 0.08 bps（豁免主动 1-tick 减仓插队单）-> 单侧快撤；
+/// 3. 2s 成交流净扫盘 >= trade_sweep_pause_notional_usd -> 单侧快撤毒侧；
+/// 4. 极端单边盘口失衡 |OBI| >= max(obi_pause_trigger, 0.92) 且该侧非减仓侧 -> 单侧快撤。
+#[allow(clippy::too_many_arguments)]
+fn evaluate_event_driven_defense(
+    now: Instant,
+    book: &LocalOrderBook,
+    exec: &BulkExecutor,
+    trade_flow: &mut TradeFlowTracker,
+    inv: &InventoryState,
+    r_cfg: &RiskConfig,
+    tick_size: f64,
+    last_bid_cancel: Option<Instant>,
+    last_ask_cancel: Option<Instant>,
+) -> EventDefenseDecision {
+    if exec.live_orders.is_empty() || !book.is_initialized() {
+        return EventDefenseDecision::None;
+    }
+
+    // 1. 剧烈中价跳变：立即全撤
+    let jump_bps = book.max_jump_bps(now, Duration::from_millis(r_cfg.vol_jump_window_ms));
+    if r_cfg.vol_jump_halt_bps > 0.0 && jump_bps >= r_cfg.vol_jump_halt_bps {
+        return EventDefenseDecision::CancelAll("event_vol_jump_fast_cancel");
+    }
+
+    const EVENT_CANCEL_COOLDOWN: Duration = Duration::from_millis(300);
+    const NAKED_EXPOSE_TRIGGER_BPS: f64 = 0.08;
+    let bid_cd_ok = last_bid_cancel
+        .map(|t| now.saturating_duration_since(t) >= EVENT_CANCEL_COOLDOWN)
+        .unwrap_or(true);
+    let ask_cd_ok = last_ask_cancel
+        .map(|t| now.saturating_duration_since(t) >= EVENT_CANCEL_COOLDOWN)
+        .unwrap_or(true);
+
+    let has_bid = exec.live_orders.values().any(|o| o.is_buy);
+    let has_ask = exec.live_orders.values().any(|o| !o.is_buy);
+    let mut cancel_bid: Option<&'static str> = None;
+    let mut cancel_ask: Option<&'static str> = None;
+
+    // 2. 挂单裸露检测（严格剔除自有单后比对外部 BBO，豁免主动 1-tick 减仓插队且仍紧贴外部顶档 1.5 ticks 内的减仓单）
+    if let Some(ext_tob) = book.top_of_book_excluding(
+        exec.live_orders
+            .values()
+            .map(|o| (o.is_buy, o.price, o.remaining_abs_sz)),
+    ) {
+        if ext_tob.mid_px > 0.0 {
+            let safe_tick = if tick_size.is_finite() && tick_size > 0.0 {
+                tick_size
+            } else {
+                0.001
+            };
+            for o in exec.live_orders.values() {
+                if o.is_buy && bid_cd_ok && cancel_bid.is_none() {
+                    let lead_px = o.price - ext_tob.bid_px;
+                    let lead_bps = (lead_px / ext_tob.mid_px) * 10_000.0;
+                    let is_intentional_1tick_reduce = inv.net_size < -1e-12
+                        && exec
+                            .order_meta_for_order(&o.oid)
+                            .map(|m| m.was_1tick_improved)
+                            .unwrap_or(false)
+                        && lead_px <= safe_tick * 1.5;
+                    if lead_bps > NAKED_EXPOSE_TRIGGER_BPS && !is_intentional_1tick_reduce {
+                        cancel_bid = Some("event_naked_bid_exposed");
+                    }
+                } else if !o.is_buy && ask_cd_ok && cancel_ask.is_none() {
+                    let lead_px = ext_tob.ask_px - o.price;
+                    let lead_bps = (lead_px / ext_tob.mid_px) * 10_000.0;
+                    let is_intentional_1tick_reduce = inv.net_size > 1e-12
+                        && exec
+                            .order_meta_for_order(&o.oid)
+                            .map(|m| m.was_1tick_improved)
+                            .unwrap_or(false)
+                        && lead_px <= safe_tick * 1.5;
+                    if lead_bps > NAKED_EXPOSE_TRIGGER_BPS && !is_intentional_1tick_reduce {
+                        cancel_ask = Some("event_naked_ask_exposed");
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 2s 成交流扫盘爆破检测
+    let tf = trade_flow.evaluate(now);
+    if r_cfg.trade_sweep_pause_notional_usd > 0.0 {
+        if has_ask
+            && ask_cd_ok
+            && cancel_ask.is_none()
+            && tf.burst_net_usd >= r_cfg.trade_sweep_pause_notional_usd
+        {
+            cancel_ask = Some("event_trade_sweep_up");
+        }
+        if has_bid
+            && bid_cd_ok
+            && cancel_bid.is_none()
+            && tf.burst_net_usd <= -r_cfg.trade_sweep_pause_notional_usd
+        {
+            cancel_bid = Some("event_trade_sweep_down");
+        }
+    }
+
+    // 4. 极端外部盘口失衡（|OBI| >= 0.92）仅撤非减仓侧，防止被扫穿
+    let obi_trigger = r_cfg.obi_pause_trigger.max(0.92);
+    let obi = book.weighted_obi_excluding(
+        r_cfg.obi_levels,
+        exec.live_orders
+            .values()
+            .map(|o| (o.is_buy, o.price, o.remaining_abs_sz)),
+    );
+    if has_ask && ask_cd_ok && cancel_ask.is_none() && obi >= obi_trigger && inv.net_size <= 1e-12 {
+        cancel_ask = Some("event_extreme_obi_ask");
+    }
+    if has_bid && bid_cd_ok && cancel_bid.is_none() && obi <= -obi_trigger && inv.net_size >= -1e-12 {
+        cancel_bid = Some("event_extreme_obi_bid");
+    }
+
+    if cancel_bid.is_some() || cancel_ask.is_some() {
+        EventDefenseDecision::CancelSides {
+            cancel_bid,
+            cancel_ask,
+        }
+    } else {
+        EventDefenseDecision::None
+    }
+}
+
+/// 当双边均需 Replace（共 4 actions）但 `quote_bucket` 令牌仅够单边（例如 2.0–3.9 tokens）时，
+/// 按优先级挑选更紧急的一侧先执行，避免全批被限流丢弃导致裸露单或减仓单卡死：
+/// Tier 3：本侧存在裸露超前挂单且正在向安全价位回退；
+/// Tier 2：本侧为减仓侧，或本侧当前空挂需回场；
+/// Tier 1：常规价格微调，按偏离当前挂单的 bps 幅度大者优先。
+#[allow(clippy::too_many_arguments)]
+fn select_degraded_side_for_throttle(
+    avail_tokens: f64,
+    bid_cost: usize,
+    ask_cost: usize,
+    bid_quotes: &[DesiredQuote],
+    ask_quotes: &[DesiredQuote],
+    tob: &TopOfBook,
+    inv: &InventoryState,
+    live_orders: &std::collections::HashMap<String, LiveOrder>,
+    tick_size: f64,
+) -> Option<bool> {
+    let bid_ok = bid_cost > 0 && avail_tokens >= bid_cost as f64;
+    let ask_ok = ask_cost > 0 && avail_tokens >= ask_cost as f64;
+    if !bid_ok && !ask_ok {
+        return None;
+    }
+    if bid_ok && !ask_ok {
+        return Some(true);
+    }
+    if ask_ok && !bid_ok {
+        return Some(false);
+    }
+
+    let safe_tick = if tick_size.is_finite() && tick_size > 0.0 {
+        tick_size
+    } else {
+        0.001
+    };
+    let mid = tob.mid_px.max(1e-9);
+
+    let resting_bid = live_orders
+        .values()
+        .filter(|o| o.is_buy)
+        .map(|o| o.price)
+        .reduce(f64::max);
+    let resting_ask = live_orders
+        .values()
+        .filter(|o| !o.is_buy)
+        .map(|o| o.price)
+        .reduce(f64::min);
+
+    let target_bid = bid_quotes.first().map(|q| q.price);
+    let target_ask = ask_quotes.first().map(|q| q.price);
+
+    let bid_naked_retreat = match (resting_bid, target_bid) {
+        (Some(rest), Some(tgt)) => rest > tob.bid_px + 0.5 * safe_tick && tgt < rest,
+        _ => false,
+    };
+    let ask_naked_retreat = match (resting_ask, target_ask) {
+        (Some(rest), Some(tgt)) => rest < tob.ask_px - 0.5 * safe_tick && tgt > rest,
+        _ => false,
+    };
+
+    let bid_tier: u8 = if bid_naked_retreat {
+        3
+    } else if inv.net_size < -1e-12 || resting_bid.is_none() {
+        2
+    } else {
+        1
+    };
+    let ask_tier: u8 = if ask_naked_retreat {
+        3
+    } else if inv.net_size > 1e-12 || resting_ask.is_none() {
+        2
+    } else {
+        1
+    };
+
+    if bid_tier != ask_tier {
+        return Some(bid_tier > ask_tier);
+    }
+
+    let bid_diff_bps = match (resting_bid, target_bid) {
+        (Some(rest), Some(tgt)) => ((tgt - rest).abs() / mid) * 10_000.0,
+        (None, Some(_)) => 100.0,
+        _ => 0.0,
+    };
+    let ask_diff_bps = match (resting_ask, target_ask) {
+        (Some(rest), Some(tgt)) => ((tgt - rest).abs() / mid) * 10_000.0,
+        (None, Some(_)) => 100.0,
+        _ => 0.0,
+    };
+    Some(bid_diff_bps >= ask_diff_bps)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -591,6 +834,9 @@ async fn main() -> Result<()> {
     let mut last_rest_reconcile_attempt: Option<Instant> = None;
     let mut presence_stats = QuotePresenceStats::default();
     let mut last_presence_log = Instant::now();
+    let mut last_throttled_at: Option<Instant> = None;
+    let mut last_event_bid_cancel: Option<Instant>;
+    let mut last_event_ask_cancel: Option<Instant>;
 
     // 基准保证金快照，用于计算纯交易小时/日盈亏
     let (init_acct, _) = exec.fetch_full_account().await?;
@@ -610,6 +856,8 @@ async fn main() -> Result<()> {
         hyst = HysteresisState::default();
         in_flatten_mode = false;
         pending_jump_reconcile = false;
+        last_event_bid_cancel = None;
+        last_event_ask_cancel = None;
         guard.set_account_reconciled(false);
 
         let _ = exec.cancel_all_rest("pre_connect_clean").await;
@@ -700,6 +948,13 @@ async fn main() -> Result<()> {
                         Some(Ok(Message::Text(txt))) => {
                             book.mark_ws_heartbeat(now);
                             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                let fill_telemetry = FillTelemetrySnapshot {
+                                    ref_basis,
+                                    momentum_state,
+                                    lighter_active: lighter_toxicity_cancel && ref_basis.ref_mid.is_some(),
+                                    obi_levels: cfg.risk.obi_levels,
+                                    last_throttled_at,
+                                };
                                 handle_ws_message_with_micro(
                                     &v,
                                     &cfg.exchange.symbol,
@@ -716,9 +971,71 @@ async fn main() -> Result<()> {
                                     &mut got_account_snapshot,
                                     &mut pending_jump_reconcile,
                                     &mut latest_equity,
+                                    Some(&fill_telemetry),
                                 );
                                 if got_account_snapshot && book.is_initialized() {
                                     guard.set_account_reconciled(true);
+                                }
+                                // 0ms 事件驱动防御快撤：在 l2Delta/l2Snapshot/trades 到达瞬间执行，消灭 250ms 轮询盲窗
+                                let msg_ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+                                if matches!(msg_ty, "l2Delta" | "l2Snapshot" | "trades")
+                                    && !in_flatten_mode
+                                    && !exec.live_orders.is_empty()
+                                {
+                                    match evaluate_event_driven_defense(
+                                        now,
+                                        &book,
+                                        &exec,
+                                        &mut trade_flow,
+                                        &inv,
+                                        &cfg.risk,
+                                        rules.tick_size,
+                                        last_event_bid_cancel,
+                                        last_event_ask_cancel,
+                                    ) {
+                                        EventDefenseDecision::None => {}
+                                        EventDefenseDecision::CancelAll(reason) => {
+                                            if exec.cancel_all_rest(reason).await.is_ok() {
+                                                hyst = HysteresisState::default();
+                                                last_event_bid_cancel = Some(now);
+                                                last_event_ask_cancel = Some(now);
+                                                presence_stats.event_fast_cancels += 1;
+                                            }
+                                        }
+                                        EventDefenseDecision::CancelSides {
+                                            cancel_bid,
+                                            cancel_ask,
+                                        } => {
+                                            if let Some(reason) = cancel_bid {
+                                                match exec.cancel_side_rest(true, reason).await {
+                                                    Ok(Some(_)) => {
+                                                        last_event_bid_cancel = Some(now);
+                                                        hyst.last_bid_px = None;
+                                                        hyst.last_bid_sz = None;
+                                                        presence_stats.event_fast_cancels += 1;
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(_) => {
+                                                        last_event_bid_cancel = Some(now);
+                                                    }
+                                                }
+                                            }
+                                            if let Some(reason) = cancel_ask {
+                                                match exec.cancel_side_rest(false, reason).await {
+                                                    Ok(Some(_)) => {
+                                                        last_event_ask_cancel = Some(now);
+                                                        hyst.last_ask_px = None;
+                                                        hyst.last_ask_sz = None;
+                                                        presence_stats.event_fast_cancels += 1;
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(_) => {
+                                                        last_event_ask_cancel = Some(now);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1146,55 +1463,207 @@ async fn main() -> Result<()> {
                         continue;
                     }
 
-                    let mut cancel_oids = Vec::new();
-                    let mut new_quotes = Vec::new();
-
-                    match decision.bid_action {
-                        SideAction::Keep => {}
-                        SideAction::CancelSide => cancel_oids.extend(exec.oids_by_side(true)),
-                        SideAction::Replace(qs) => {
-                            cancel_oids.extend(exec.oids_by_side(true));
-                            new_quotes.extend(qs);
-                        }
-                    }
-                    match decision.ask_action {
-                        SideAction::Keep => {}
-                        SideAction::CancelSide => cancel_oids.extend(exec.oids_by_side(false)),
-                        SideAction::Replace(qs) => {
-                            cancel_oids.extend(exec.oids_by_side(false));
-                            new_quotes.extend(qs);
-                        }
-                    }
-
                     if decision.reason == "spread_gate_reduce_only" {
                         presence_stats.spread_gated_ticks += 1;
                     } else if decision.reason == "lighter_momentum_one_sided" {
                         presence_stats.toxicity_paused_ticks += 1;
                     }
 
-                    if !cancel_oids.is_empty() || !new_quotes.is_empty() {
-                        match exec
-                            .execute_batch_quote_with_mid(
-                                cancel_oids,
-                                new_quotes,
-                                cfg.quote.allow_alo_slide,
-                                Some(tob.mid_px),
-                            )
-                            .await
-                        {
-                            Ok(Some((_, _, rtt_ms))) => {
-                                hyst = next_hyst;
-                                sync_hysteresis_with_live_orders(&mut hyst, &exec.live_orders);
-                                ledger.record_rtt(rtt_ms);
+                    let bid_improved_1tick = match &decision.bid_action {
+                        SideAction::Replace(qs) => {
+                            qs.iter().any(|q| q.price > tob.bid_px + 0.5 * rules.tick_size)
+                        }
+                        _ => false,
+                    };
+                    let ask_improved_1tick = match &decision.ask_action {
+                        SideAction::Replace(qs) => {
+                            qs.iter().any(|q| q.price < tob.ask_px - 0.5 * rules.tick_size)
+                        }
+                        _ => false,
+                    };
+
+                    let bid_cancel_oids = match &decision.bid_action {
+                        SideAction::Keep => Vec::new(),
+                        SideAction::CancelSide | SideAction::Replace(_) => exec.oids_by_side(true),
+                    };
+                    let ask_cancel_oids = match &decision.ask_action {
+                        SideAction::Keep => Vec::new(),
+                        SideAction::CancelSide | SideAction::Replace(_) => exec.oids_by_side(false),
+                    };
+                    let bid_new_quotes = match &decision.bid_action {
+                        SideAction::Replace(qs) => qs.clone(),
+                        _ => Vec::new(),
+                    };
+                    let ask_new_quotes = match &decision.ask_action {
+                        SideAction::Replace(qs) => qs.clone(),
+                        _ => Vec::new(),
+                    };
+
+                    let bid_cost = bid_cancel_oids.len() + bid_new_quotes.len();
+                    let ask_cost = ask_cancel_oids.len() + ask_new_quotes.len();
+                    let combined_cost = bid_cost + ask_cost;
+                    let has_any_new_quotes = !bid_new_quotes.is_empty() || !ask_new_quotes.is_empty();
+
+                    if combined_cost == 0 {
+                        hyst = next_hyst;
+                    } else {
+                        let avail_tokens = exec.quote_bucket_available_tokens();
+                        let bid_is_pure_cancel =
+                            matches!(decision.bid_action, SideAction::CancelSide) && !bid_cancel_oids.is_empty();
+                        let ask_is_pure_cancel =
+                            matches!(decision.ask_action, SideAction::CancelSide) && !ask_cancel_oids.is_empty();
+                        let bid_is_replace = !bid_new_quotes.is_empty();
+                        let ask_is_replace = !ask_new_quotes.is_empty();
+
+                        if has_any_new_quotes && avail_tokens < combined_cost as f64 && (bid_is_pure_cancel ^ ask_is_pure_cancel) && (bid_is_replace ^ ask_is_replace) {
+                            // 拆单优先保障纯撤单走 cancel_bucket（0 quote_bucket 消耗），再尝试提交另一侧新单
+                            let (pure_c_oids, pure_c_is_bid, rep_c_oids, rep_qs, rep_is_bid) = if bid_is_pure_cancel {
+                                (bid_cancel_oids, true, ask_cancel_oids, ask_new_quotes, false)
+                            } else {
+                                (ask_cancel_oids, false, bid_cancel_oids, bid_new_quotes, true)
+                            };
+                            match exec
+                                .execute_batch_quote_with_meta(
+                                    pure_c_oids,
+                                    Vec::new(),
+                                    cfg.quote.allow_alo_slide,
+                                    Some(tob.mid_px),
+                                    false,
+                                    false,
+                                )
+                                .await
+                            {
+                                Ok(Some((_, _, rtt_ms))) => {
+                                    if pure_c_is_bid {
+                                        hyst.last_bid_px = next_hyst.last_bid_px;
+                                        hyst.last_bid_sz = next_hyst.last_bid_sz;
+                                    } else {
+                                        hyst.last_ask_px = next_hyst.last_ask_px;
+                                        hyst.last_ask_sz = next_hyst.last_ask_sz;
+                                    }
+                                    sync_hysteresis_with_live_orders(&mut hyst, &exec.live_orders);
+                                    ledger.record_rtt(rtt_ms);
+                                    presence_stats.degraded_single_side += 1;
+                                }
+                                Ok(None) => {
+                                    last_throttled_at = Some(now);
+                                    presence_stats.throttled_ticks += 1;
+                                }
+                                Err(e) => tracing::error!(error = %e, "split pure-cancel batch failed"),
                             }
-                            Ok(None) => {
-                                // 令牌桶限流跳过时严禁提前覆写 hyst，确保下一 tick 立即重试！
+                            if exec.quote_bucket_available_tokens() >= (rep_c_oids.len() + rep_qs.len()) as f64 {
+                                match exec
+                                    .execute_batch_quote_with_meta(
+                                        rep_c_oids,
+                                        rep_qs,
+                                        cfg.quote.allow_alo_slide,
+                                        Some(tob.mid_px),
+                                        rep_is_bid && bid_improved_1tick,
+                                        !rep_is_bid && ask_improved_1tick,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some((_, _, rtt_ms))) => {
+                                        if rep_is_bid {
+                                            hyst.last_bid_px = next_hyst.last_bid_px;
+                                            hyst.last_bid_sz = next_hyst.last_bid_sz;
+                                        } else {
+                                            hyst.last_ask_px = next_hyst.last_ask_px;
+                                            hyst.last_ask_sz = next_hyst.last_ask_sz;
+                                        }
+                                        sync_hysteresis_with_live_orders(&mut hyst, &exec.live_orders);
+                                        ledger.record_rtt(rtt_ms);
+                                    }
+                                    Ok(None) => {
+                                        last_throttled_at = Some(now);
+                                        presence_stats.throttled_ticks += 1;
+                                    }
+                                    Err(e) => tracing::error!(error = %e, "split replace batch failed"),
+                                }
+                            } else {
+                                last_throttled_at = Some(now);
                                 presence_stats.throttled_ticks += 1;
                             }
-                            Err(e) => tracing::error!(error = %e, "execute_batch_quote failed"),
+                        } else if bid_is_replace && ask_is_replace && avail_tokens < combined_cost as f64 {
+                            // 双边均需 Replace 但令牌不足 4.0：降级仅执行优先级更高的一侧，避免全批丢弃！
+                            if let Some(pick_bid) = select_degraded_side_for_throttle(
+                                avail_tokens,
+                                bid_cost,
+                                ask_cost,
+                                &bid_new_quotes,
+                                &ask_new_quotes,
+                                &tob,
+                                &inv,
+                                &exec.live_orders,
+                                rules.tick_size,
+                            ) {
+                                let (c_oids, n_qs, b_imp, a_imp) = if pick_bid {
+                                    (bid_cancel_oids, bid_new_quotes, bid_improved_1tick, false)
+                                } else {
+                                    (ask_cancel_oids, ask_new_quotes, false, ask_improved_1tick)
+                                };
+                                match exec
+                                    .execute_batch_quote_with_meta(
+                                        c_oids,
+                                        n_qs,
+                                        cfg.quote.allow_alo_slide,
+                                        Some(tob.mid_px),
+                                        b_imp,
+                                        a_imp,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some((_, _, rtt_ms))) => {
+                                        if pick_bid {
+                                            hyst.last_bid_px = next_hyst.last_bid_px;
+                                            hyst.last_bid_sz = next_hyst.last_bid_sz;
+                                        } else {
+                                            hyst.last_ask_px = next_hyst.last_ask_px;
+                                            hyst.last_ask_sz = next_hyst.last_ask_sz;
+                                        }
+                                        sync_hysteresis_with_live_orders(&mut hyst, &exec.live_orders);
+                                        ledger.record_rtt(rtt_ms);
+                                        presence_stats.degraded_single_side += 1;
+                                    }
+                                    Ok(None) => {
+                                        last_throttled_at = Some(now);
+                                        presence_stats.throttled_ticks += 1;
+                                    }
+                                    Err(e) => tracing::error!(error = %e, "degraded single-side quote failed"),
+                                }
+                            } else {
+                                last_throttled_at = Some(now);
+                                presence_stats.throttled_ticks += 1;
+                            }
+                        } else {
+                            let mut cancel_oids = bid_cancel_oids;
+                            cancel_oids.extend(ask_cancel_oids);
+                            let mut new_quotes = bid_new_quotes;
+                            new_quotes.extend(ask_new_quotes);
+                            match exec
+                                .execute_batch_quote_with_meta(
+                                    cancel_oids,
+                                    new_quotes,
+                                    cfg.quote.allow_alo_slide,
+                                    Some(tob.mid_px),
+                                    bid_improved_1tick,
+                                    ask_improved_1tick,
+                                )
+                                .await
+                            {
+                                Ok(Some((_, _, rtt_ms))) => {
+                                    hyst = next_hyst;
+                                    sync_hysteresis_with_live_orders(&mut hyst, &exec.live_orders);
+                                    ledger.record_rtt(rtt_ms);
+                                }
+                                Ok(None) => {
+                                    // 令牌桶限流跳过时严禁提前覆写 hyst，确保下一 tick 立即重试！
+                                    last_throttled_at = Some(now);
+                                    presence_stats.throttled_ticks += 1;
+                                }
+                                Err(e) => tracing::error!(error = %e, "execute_batch_quote failed"),
+                            }
                         }
-                    } else {
-                        hyst = next_hyst;
                     }
 
                     presence_stats.observe_resting(&exec.live_orders);
@@ -1419,6 +1888,7 @@ fn apply_ws_fill_with_guard(
     inv: &mut InventoryState,
     ledger: &mut DualLedger,
     mut post_fill_guard: Option<&mut PostFillSideGuard>,
+    fill_telemetry: Option<&FillTelemetrySnapshot>,
 ) {
     match serde_json::from_value::<WsFill>(fill_val.clone()) {
         Ok(fill) => {
@@ -1434,8 +1904,63 @@ fn apply_ws_fill_with_guard(
                 return;
             }
             let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
-            let mid_at_quote = exec.quote_mid_for_order(&fill.order_id);
-            if ledger.on_fill(&fill, mid, mid_at_quote, now) {
+            let order_meta = exec.order_meta_for_order(&fill.order_id);
+            let mid_at_quote = order_meta
+                .and_then(|m| m.mid_at_quote)
+                .or_else(|| exec.quote_mid_for_order(&fill.order_id));
+
+            // 严格在更新 inv.net_size 之前采集 8 维微观结构归因上下文
+            let ext_tob = book
+                .top_of_book_excluding(
+                    exec.live_orders
+                        .values()
+                        .map(|o| (o.is_buy, o.price, o.remaining_abs_sz)),
+                )
+                .or_else(|| book.top_of_book());
+            let l1_ext_notional_usd = ext_tob.map(|t| {
+                if fill.is_buy {
+                    t.bid_px * t.bid_sz
+                } else {
+                    t.ask_px * t.ask_sz
+                }
+            });
+            let pre_notional_signed = inv.net_size * mid;
+            let is_reducing = Some(
+                (fill.is_buy && pre_notional_signed <= -12.50)
+                    || (!fill.is_buy && pre_notional_signed >= 12.50),
+            );
+            let micro_ctx = FillMicroContext {
+                ref_residual_bps: fill_telemetry
+                    .and_then(|s| s.ref_basis.healthy.then_some(s.ref_basis.residual_bps)),
+                lighter_200ms_ret_bps: fill_telemetry.and_then(|s| {
+                    (s.lighter_active && s.momentum_state.fast_move_bps.is_finite())
+                        .then_some(s.momentum_state.fast_move_bps)
+                }),
+                lighter_1000ms_ret_bps: fill_telemetry.and_then(|s| {
+                    (s.lighter_active && s.momentum_state.slow_move_bps.is_finite())
+                        .then_some(s.momentum_state.slow_move_bps)
+                }),
+                weighted_obi: fill_telemetry.filter(|_| book.is_initialized()).map(|s| {
+                    book.weighted_obi_excluding(
+                        s.obi_levels.max(1),
+                        exec.live_orders
+                            .values()
+                            .map(|o| (o.is_buy, o.price, o.remaining_abs_sz)),
+                    )
+                }),
+                l1_ext_notional_usd,
+                order_age_ms: order_meta
+                    .map(|m| now.saturating_duration_since(m.placed_at).as_millis() as u64),
+                is_reducing,
+                was_1tick_improved: order_meta.map(|m| m.was_1tick_improved),
+                throttled_recently: fill_telemetry.map(|s| {
+                    s.last_throttled_at
+                        .map(|t| now.saturating_duration_since(t) <= Duration::from_secs(2))
+                        .unwrap_or(false)
+                }),
+            };
+
+            if ledger.on_fill_with_context(&fill, mid, mid_at_quote, &micro_ctx, now) {
                 if let Some(pfg) = post_fill_guard.as_mut() {
                     pfg.record_fill(fill.is_buy, now);
                 }
@@ -1474,6 +1999,12 @@ fn apply_ws_fill_with_guard(
                     notional_usd = fill.price * fill.size.abs(),
                     mid_at_fill = mid,
                     mid_at_quote = ?mid_at_quote,
+                    is_reducing = ?micro_ctx.is_reducing,
+                    was_1tick_improved = ?micro_ctx.was_1tick_improved,
+                    order_age_ms = ?micro_ctx.order_age_ms,
+                    ref_residual_bps = ?micro_ctx.ref_residual_bps,
+                    weighted_obi = ?micro_ctx.weighted_obi,
+                    throttled_recently = ?micro_ctx.throttled_recently,
                     net_size_after = inv.net_size,
                     "maker fill recorded"
                 );
@@ -1509,6 +2040,7 @@ fn apply_ws_fill(
         exec,
         inv,
         ledger,
+        None,
         None,
     );
 }
@@ -1800,6 +2332,7 @@ fn handle_ws_message_with_sync_ts(
         got_account_snapshot,
         pending_jump_reconcile,
         latest_equity,
+        None,
     );
 }
 
@@ -1820,6 +2353,7 @@ fn handle_ws_message_with_micro(
     got_account_snapshot: &mut bool,
     pending_jump_reconcile: &mut bool,
     latest_equity: &mut f64,
+    fill_telemetry: Option<&FillTelemetrySnapshot>,
 ) {
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
     let data = v.get("data");
@@ -1902,6 +2436,7 @@ fn handle_ws_message_with_micro(
                             inv,
                             ledger,
                             Some(post_fill_guard),
+                            fill_telemetry,
                         );
                     }
                     "positionUpdate" => {
@@ -1973,6 +2508,7 @@ fn handle_ws_message_with_micro(
                         inv,
                         ledger,
                         Some(post_fill_guard),
+                        fill_telemetry,
                     );
                 }
                 if let Some(arr) = d.get("fills").and_then(Value::as_array) {
@@ -1988,6 +2524,7 @@ fn handle_ws_message_with_micro(
                             inv,
                             ledger,
                             Some(post_fill_guard),
+                            fill_telemetry,
                         );
                     }
                 }
@@ -2712,5 +3249,220 @@ mod tests {
         let d_pingpong = pfg.evaluate(t3 + Duration::from_millis(1300), &cfg.inventory);
         assert_eq!(d_pingpong.extra_ask_edge_bps, 0.0);
         assert_eq!(d_pingpong.extra_bid_edge_bps, 0.0);
+    }
+
+    #[test]
+    fn event_driven_defense_cancels_naked_and_sweep_while_exempting_intentional_1tick_reduce() {
+        let (mut exec, _guard, mut book, t0) = test_components();
+        let raw = include_str!("../config.example.toml");
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        let mut tf = TradeFlowTracker::new(Duration::from_secs(2), Duration::from_secs(60));
+        let mut inv = InventoryState::default();
+
+        // 挂一笔买单在 7350.00（与外部 BBO 齐平），然后外部买一突然下撤到 7349.85（裸露 ~0.20 bps > 0.08 bps）
+        exec.live_orders.insert(
+            "bid_1".into(),
+            LiveOrder {
+                oid: "bid_1".into(),
+                is_buy: true,
+                price: 7350.0,
+                remaining_abs_sz: 0.02,
+                mid_at_quote: Some(7350.25),
+            },
+        );
+        book.apply_snapshot(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
+                timestamp: 2000,
+                levels: [
+                    vec![
+                        RawBookLevel::Arr(7350.0, 0.02), // 仅剩我们自己的买单
+                        RawBookLevel::Arr(7349.85, 5.0), // 外部真实买一已撤退
+                    ],
+                    vec![RawBookLevel::Arr(7350.5, 5.0)],
+                ],
+            },
+            t0 + Duration::from_millis(50),
+        );
+        let d1 = evaluate_event_driven_defense(
+            t0 + Duration::from_millis(50),
+            &book,
+            &exec,
+            &mut tf,
+            &inv,
+            &cfg.risk,
+            0.001,
+            None,
+            None,
+        );
+        assert_eq!(
+            d1,
+            EventDefenseDecision::CancelSides {
+                cancel_bid: Some("event_naked_bid_exposed"),
+                cancel_ask: None,
+            }
+        );
+
+        // 冷却期内（<300ms）不重复触发买侧快撤
+        let d_cd = evaluate_event_driven_defense(
+            t0 + Duration::from_millis(150),
+            &book,
+            &exec,
+            &mut tf,
+            &inv,
+            &cfg.risk,
+            0.001,
+            Some(t0 + Duration::from_millis(50)),
+            None,
+        );
+        assert_eq!(d_cd, EventDefenseDecision::None);
+
+        // 验证主动 1-tick 减仓插队豁免：空仓持仓 + 挂单仅高出外部买一 1 tick（0.001）且有 1-tick 标记 -> 不误撤
+        exec.live_orders.clear();
+        let resp_json = json!({
+            "status": "ok",
+            "response": { "data": { "statuses": [ { "resting": { "oid": "bid_reduce_1tick" } } ] } }
+        });
+        let resp: crate::protocol::types::OrderResponse =
+            serde_json::from_value(resp_json.clone()).unwrap();
+        exec.apply_batch_order_response_with_meta(
+            &[],
+            &[DesiredQuote {
+                is_buy: true,
+                price: 7349.851,
+                size: 0.02,
+                reduce_only: true,
+            }],
+            Some(7350.175),
+            true,
+            false,
+            &resp,
+            &resp_json,
+        );
+        book.apply_snapshot(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
+                timestamp: 3000,
+                levels: [
+                    vec![
+                        RawBookLevel::Arr(7349.851, 0.02),
+                        RawBookLevel::Arr(7349.85, 5.0),
+                    ],
+                    vec![RawBookLevel::Arr(7350.5, 5.0)],
+                ],
+            },
+            t0 + Duration::from_millis(400),
+        );
+        inv.net_size = -0.02;
+        let d_exempt = evaluate_event_driven_defense(
+            t0 + Duration::from_millis(400),
+            &book,
+            &exec,
+            &mut tf,
+            &inv,
+            &cfg.risk,
+            0.001,
+            None,
+            None,
+        );
+        assert_eq!(d_exempt, EventDefenseDecision::None);
+
+        // 验证 2s 大额买扫单瞬时快撤卖侧
+        exec.live_orders.insert(
+            "ask_1".into(),
+            LiveOrder {
+                oid: "ask_1".into(),
+                is_buy: false,
+                price: 7350.5,
+                remaining_abs_sz: 0.02,
+                mid_at_quote: Some(7350.175),
+            },
+        );
+        let tob_snap = book.top_of_book();
+        tf.record_trade(t0 + Duration::from_millis(450), 7350.5, 4.0, tob_snap.as_ref());
+        let d_sweep = evaluate_event_driven_defense(
+            t0 + Duration::from_millis(460),
+            &book,
+            &exec,
+            &mut tf,
+            &inv,
+            &cfg.risk,
+            0.001,
+            None,
+            None,
+        );
+        assert_eq!(
+            d_sweep,
+            EventDefenseDecision::CancelSides {
+                cancel_bid: None,
+                cancel_ask: Some("event_trade_sweep_up"),
+            }
+        );
+    }
+
+    #[test]
+    fn degraded_throttle_prioritizes_naked_retreat_and_reducing_side() {
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 5.0,
+            ask_px: 7350.5,
+            ask_sz: 5.0,
+            mid_px: 7350.25,
+            spread_bps: 0.68,
+        };
+        let bid_qs = vec![DesiredQuote {
+            is_buy: true,
+            price: 7349.95,
+            size: 0.02,
+            reduce_only: false,
+        }];
+        let ask_qs = vec![DesiredQuote {
+            is_buy: false,
+            price: 7350.55,
+            size: 0.02,
+            reduce_only: false,
+        }];
+
+        // 1. 买单裸露在 7350.20（高于外部买一 7350.00）且需要回退，即使当前多仓（卖侧为减仓侧），买侧裸露回退仍是 Tier 3 最高优！
+        let mut live = std::collections::HashMap::new();
+        live.insert(
+            "b1".into(),
+            LiveOrder {
+                oid: "b1".into(),
+                is_buy: true,
+                price: 7350.20,
+                remaining_abs_sz: 0.02,
+                mid_at_quote: Some(7350.25),
+            },
+        );
+        live.insert(
+            "a1".into(),
+            LiveOrder {
+                oid: "a1".into(),
+                is_buy: false,
+                price: 7350.50,
+                remaining_abs_sz: 0.02,
+                mid_at_quote: Some(7350.25),
+            },
+        );
+        let mut inv = InventoryState::default();
+        inv.net_size = 0.02; // long -> ask is reducing
+        assert_eq!(
+            select_degraded_side_for_throttle(2.5, 2, 2, &bid_qs, &ask_qs, &tob, &inv, &live, 0.001),
+            Some(true)
+        );
+
+        // 2. 双边都未裸露，当前多仓 -> 卖侧（减仓侧 Tier 2）优先于买侧（Tier 1）
+        live.get_mut("b1").unwrap().price = 7350.0;
+        assert_eq!(
+            select_degraded_side_for_throttle(2.5, 2, 2, &bid_qs, &ask_qs, &tob, &inv, &live, 0.001),
+            Some(false)
+        );
+
+        // 3. 令牌连单边都不够（< 2.0）-> 返回 None
+        assert_eq!(
+            select_degraded_side_for_throttle(1.5, 2, 2, &bid_qs, &ask_qs, &tob, &inv, &live, 0.001),
+            None
+        );
     }
 }

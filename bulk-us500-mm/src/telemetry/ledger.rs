@@ -17,6 +17,20 @@ struct PendingMarkout {
     due_at: Instant,
 }
 
+/// 第一阶段 8 维微观结构归因上下文（可选字段，旧脚本与旧日志 100% 向前向后兼容）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FillMicroContext {
+    pub ref_residual_bps: Option<f64>,
+    pub lighter_200ms_ret_bps: Option<f64>,
+    pub lighter_1000ms_ret_bps: Option<f64>,
+    pub weighted_obi: Option<f64>,
+    pub l1_ext_notional_usd: Option<f64>,
+    pub order_age_ms: Option<u64>,
+    pub is_reducing: Option<bool>,
+    pub was_1tick_improved: Option<bool>,
+    pub throttled_recently: Option<bool>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "event")]
 enum LedgerEvent<'a> {
@@ -39,6 +53,24 @@ enum LedgerEvent<'a> {
         exchange_fee_usd: f64,
         /// 独立激励账本：预估返佣（绝不计入纯交易 PnL）
         est_rebate_usd: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ref_residual_bps: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lighter_200ms_ret_bps: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lighter_1000ms_ret_bps: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        weighted_obi: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        l1_ext_notional_usd: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        order_age_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        is_reducing: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        was_1tick_improved: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        throttled_recently: Option<bool>,
     },
     Markout {
         ts_utc: String,
@@ -149,6 +181,24 @@ impl DualLedger {
         mid_at_quote: Option<f64>,
         now: Instant,
     ) -> bool {
+        self.on_fill_with_context(
+            fill,
+            current_mid,
+            mid_at_quote,
+            &FillMicroContext::default(),
+            now,
+        )
+    }
+
+    /// 带 8 维微观结构归因上下文的幂等成交记录（Phase 1 Markout 归因采集专用）
+    pub fn on_fill_with_context(
+        &mut self,
+        fill: &WsFill,
+        current_mid: f64,
+        mid_at_quote: Option<f64>,
+        micro: &FillMicroContext,
+        now: Instant,
+    ) -> bool {
         if !self.seen_trade_ids.insert(fill.trade_id.clone()) {
             return false;
         }
@@ -187,6 +237,15 @@ impl DualLedger {
             quote_spread_capture_bps,
             exchange_fee_usd: fill.fee,
             est_rebate_usd,
+            ref_residual_bps: micro.ref_residual_bps.filter(|v| v.is_finite()),
+            lighter_200ms_ret_bps: micro.lighter_200ms_ret_bps.filter(|v| v.is_finite()),
+            lighter_1000ms_ret_bps: micro.lighter_1000ms_ret_bps.filter(|v| v.is_finite()),
+            weighted_obi: micro.weighted_obi.filter(|v| v.is_finite()),
+            l1_ext_notional_usd: micro.l1_ext_notional_usd.filter(|v| v.is_finite()),
+            order_age_ms: micro.order_age_ms,
+            is_reducing: micro.is_reducing,
+            was_1tick_improved: micro.was_1tick_improved,
+            throttled_recently: micro.throttled_recently,
         });
 
         for &h in &[1_u64, 5, 30] {
@@ -297,6 +356,33 @@ mod tests {
         assert!((v["mid_at_quote"].as_f64().unwrap() - 7350.30).abs() < 1e-9);
         let qsc = v["quote_spread_capture_bps"].as_f64().unwrap();
         assert!((qsc - (0.30 / 7350.30 * 10_000.0)).abs() < 1e-6);
+
+        // 验证 8 维微观结构归因上下文写入 JSONL
+        let fill2 = WsFill {
+            trade_id: "1017846864:6".into(),
+            ..fill
+        };
+        let ctx = FillMicroContext {
+            ref_residual_bps: Some(-0.85),
+            lighter_200ms_ret_bps: Some(-1.12),
+            lighter_1000ms_ret_bps: Some(-1.55),
+            weighted_obi: Some(-0.62),
+            l1_ext_notional_usd: Some(48_500.0),
+            order_age_ms: Some(4_320),
+            is_reducing: Some(false),
+            was_1tick_improved: Some(true),
+            throttled_recently: Some(false),
+        };
+        assert!(ledger.on_fill_with_context(&fill2, 7350.0, Some(7350.30), &ctx, Instant::now()));
+        let content2 = std::fs::read_to_string(&ledger.log_path).unwrap();
+        let line2 = content2.lines().nth(1).unwrap();
+        let v2: Value = serde_json::from_str(line2).unwrap();
+        assert!((v2["ref_residual_bps"].as_f64().unwrap() - (-0.85)).abs() < 1e-9);
+        assert!((v2["lighter_200ms_ret_bps"].as_f64().unwrap() - (-1.12)).abs() < 1e-9);
+        assert_eq!(v2["order_age_ms"].as_u64().unwrap(), 4_320);
+        assert_eq!(v2["is_reducing"].as_bool().unwrap(), false);
+        assert_eq!(v2["was_1tick_improved"].as_bool().unwrap(), true);
+        assert_eq!(v2["throttled_recently"].as_bool().unwrap(), false);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

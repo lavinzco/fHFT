@@ -23,8 +23,8 @@ level_notional_usd = 140.0
 level_step_bps = 0.35
 # 相对盘口顶档的内缩/外退偏移（bps，0.0 = 挂在 BBO 顶档）
 base_edge_offset_bps = 0.0
-# 价格死区（bps）：0.08 bps (~58 ticks / ~$0.058) 兼顾紧贴真实 L1 跟盘与 <= 3.0 actions/s 令牌预算，远大于 1-tick 插队幅度杜绝螺旋
-price_hysteresis_bps = 0.08
+# 价格死区（bps）：0.10 bps (~72 ticks / ~$0.072) 配合 0ms 裸露快撤，既减少 ~35% 常规改单限流又绝不放任裸露毒单
+price_hysteresis_bps = 0.10
 # 数量死区比例（15% 以内不重挂）
 size_hysteresis_ratio = 0.15
 # 沙盒默认严格 ALO（撞盘即拒）；开启 ALO_SLIDE 时强制以回报价回写本地状态
