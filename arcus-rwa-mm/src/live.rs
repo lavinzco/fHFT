@@ -13,10 +13,11 @@ use crate::marketdata::{now_ms, MarketWake};
 use crate::strategy::quote_engine::{
     compute_quotes, is_bulk_signal_valid, update_basis_ema, InventoryAndSignalState, QuoteAction,
 };
-use crate::telemetry::ledger::spawn_ledger_task;
+use crate::telemetry::ledger::{spawn_ledger_task, StrategyTelemetryCounters};
 use anyhow::{anyhow, Result};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch, RwLock};
@@ -144,6 +145,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         event_tx.clone(),
         shutdown_tx.subscribe(),
     )?;
+    let strategy_counters = Arc::new(StrategyTelemetryCounters::default());
     let ledger_path = cfg
         .runtime
         .log_dir
@@ -152,6 +154,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         ledger_path,
         arcus_store.clone(),
         exec_state.clone(),
+        strategy_counters.clone(),
         ledger_ev_rx,
         shutdown_tx.subscribe(),
     );
@@ -236,6 +239,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                             &bulk_store,
                             &exec_state,
                             &mut per_market,
+                            &strategy_counters,
                             &cmd_tx,
                         ).await;
                     }
@@ -250,6 +254,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                             &bulk_store,
                             &exec_state,
                             &mut per_market,
+                            &strategy_counters,
                             &cmd_tx,
                         ).await;
                     }
@@ -274,6 +279,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                             &bulk_store,
                             &exec_state,
                             &mut per_market,
+                            &strategy_counters,
                             &cmd_tx,
                         ).await;
                     }
@@ -288,6 +294,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                                 &bulk_store,
                                 &exec_state,
                                 &mut per_market,
+                                &strategy_counters,
                                 &cmd_tx,
                             ).await;
                         }
@@ -304,6 +311,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                                 &bulk_store,
                                 &exec_state,
                                 &mut per_market,
+                                &strategy_counters,
                                 &cmd_tx,
                             ).await;
                         }
@@ -323,6 +331,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         &bulk_store,
                         &exec_state,
                         &mut per_market,
+                        &strategy_counters,
                         &cmd_tx,
                     ).await;
                 }
@@ -356,6 +365,7 @@ async fn evaluate_market(
     bulk_store: &Arc<BulkMarketStore>,
     exec_state: &Arc<RwLock<AccountExecutionState>>,
     per_market: &mut HashMap<u32, PerMarketRuntime>,
+    strategy_counters: &Arc<StrategyTelemetryCounters>,
     cmd_tx: &mpsc::Sender<ExecCommand>,
 ) {
     let Some(mkt_cfg) = market_cfgs.get(&market_id) else {
@@ -392,9 +402,12 @@ async fn evaluate_market(
     let bulk_opt = bulk_store.get_signal(&mkt_cfg.symbol, ts_ms).await;
     let rt = per_market.entry(market_id).or_default();
 
-    // 更新 60s 滚动基差 EMA（仅当 BULK 信号通过异常过滤时更新）
+    // 更新 60s 滚动基差 EMA（仅当 BULK 信号通过异常过滤时更新），并记录有效/无效遥测
     if let Some(ref b) = bulk_opt {
         if is_bulk_signal_valid(b, &cfg.bulk_filter) {
+            strategy_counters
+                .bulk_valid_ticks
+                .fetch_add(1, Ordering::Relaxed);
             let dt_secs = if rt.last_basis_update_ms == 0 {
                 0.0
             } else {
@@ -408,7 +421,15 @@ async fn evaluate_market(
                 mkt_cfg.basis_ema_window_secs,
             );
             rt.last_basis_update_ms = ts_ms;
+        } else {
+            strategy_counters
+                .bulk_invalid_ticks
+                .fetch_add(1, Ordering::Relaxed);
         }
+    } else {
+        strategy_counters
+            .bulk_invalid_ticks
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     // 汇总其它标的最新 mid，用于计算双币 $175 总敞口上限
@@ -479,10 +500,21 @@ async fn evaluate_market(
             ask,
             emergency_cancel_bid,
             emergency_cancel_ask,
+            basis_defend_triggered,
             new_bid_cooldown_until_ms,
             new_ask_cooldown_until_ms,
-            ..
+            note,
         } => {
+            if (emergency_cancel_bid || emergency_cancel_ask) && note == "BULK_JUMP_TOXIC_CANCEL" {
+                strategy_counters
+                    .bulk_jump_cancels
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if basis_defend_triggered {
+                strategy_counters
+                    .basis_defends
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(prev) = rt.last_halt_reason.take() {
                 info!(
                     symbol = %mkt_cfg.symbol,

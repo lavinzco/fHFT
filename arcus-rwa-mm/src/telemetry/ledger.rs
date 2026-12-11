@@ -11,6 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch, RwLock};
@@ -125,6 +126,26 @@ pub fn compute_rtt_percentiles(samples: &VecDeque<f64>) -> Option<RttPercentiles
     })
 }
 
+/// 策略热路径无锁原子计数器（统计 BULK 快锚有效率、跳价撤单与基差防御触发次数）
+#[derive(Debug, Default)]
+pub struct StrategyTelemetryCounters {
+    pub bulk_valid_ticks: AtomicU64,
+    pub bulk_invalid_ticks: AtomicU64,
+    pub bulk_jump_cancels: AtomicU64,
+    pub basis_defends: AtomicU64,
+}
+
+impl StrategyTelemetryCounters {
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.bulk_valid_ticks.load(Ordering::Relaxed),
+            self.bulk_invalid_ticks.load(Ordering::Relaxed),
+            self.bulk_jump_cancels.load(Ordering::Relaxed),
+            self.basis_defends.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// 独立双账本状态（拆分纯点差、1s/5s/30s Markout、资金费、手续费与操作 RTT）
 #[derive(Debug, Default)]
 pub struct DualLedger {
@@ -139,12 +160,17 @@ pub struct DualLedger {
     pub markout_count_by_horizon: HashMap<u64, u64>,
     pub pending_markouts: Vec<PendingMarkout>,
     pub rtt_windows: HashMap<&'static str, VecDeque<f64>>,
+    pub op_total_counts: HashMap<&'static str, u64>,
     pub op_error_counts: HashMap<&'static str, u64>,
+    pub async_reject_post_only_cross: u64,
+    pub async_reject_order_not_found: u64,
+    pub async_reject_other: u64,
 }
 
 impl DualLedger {
     pub fn record_rtt(&mut self, op: ExecOpKind, status: u64, rtt_ms: f64) {
         let key = op.as_str();
+        *self.op_total_counts.entry(key).or_insert(0) += 1;
         let win = self.rtt_windows.entry(key).or_default();
         win.push_back(rtt_ms);
         while win.len() > RTT_WINDOW_CAP {
@@ -152,6 +178,20 @@ impl DualLedger {
         }
         if status != 200 && status != 202 {
             *self.op_error_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_order_terminal(&mut self, status: &str, rejection_reason: Option<&str>) {
+        if !status.eq_ignore_ascii_case("REJECTED") {
+            return;
+        }
+        let reason_upper = rejection_reason.unwrap_or("").to_ascii_uppercase();
+        if reason_upper.contains("POST_ONLY_WOULD_CROSS") {
+            self.async_reject_post_only_cross += 1;
+        } else if reason_upper.contains("ORDER_NOT_FOUND") {
+            self.async_reject_order_not_found += 1;
+        } else {
+            self.async_reject_other += 1;
         }
     }
 
@@ -303,20 +343,36 @@ impl DualLedger {
         out
     }
 
-    /// 输出周期双账本 + RTT P50/P95/P99 汇总快照
+    /// 输出周期双账本 + RTT P50/P95/P99 + BULK 防御与异步拒单累计汇总快照
     pub fn build_summary_entry(
         &self,
         ts_ms: u64,
         exchange_equity: Option<Decimal>,
         free_collateral: Option<Decimal>,
     ) -> Value {
+        self.build_summary_entry_with_counters(ts_ms, exchange_equity, free_collateral, None)
+    }
+
+    pub fn build_summary_entry_with_counters(
+        &self,
+        ts_ms: u64,
+        exchange_equity: Option<Decimal>,
+        free_collateral: Option<Decimal>,
+        strategy_counters: Option<&StrategyTelemetryCounters>,
+    ) -> Value {
         let mut rtt_map = serde_json::Map::new();
         for (&op_name, samples) in &self.rtt_windows {
             if let Some(p) = compute_rtt_percentiles(samples) {
+                let total = self
+                    .op_total_counts
+                    .get(op_name)
+                    .copied()
+                    .unwrap_or(p.count as u64);
                 rtt_map.insert(
                     op_name.to_owned(),
                     json!({
                         "n": p.count,
+                        "total": total,
                         "p50_ms": (p.p50_ms * 100.0).round() / 100.0,
                         "p95_ms": (p.p95_ms * 100.0).round() / 100.0,
                         "p99_ms": (p.p99_ms * 100.0).round() / 100.0,
@@ -325,6 +381,16 @@ impl DualLedger {
                 );
             }
         }
+
+        let (bulk_valid, bulk_invalid, bulk_jump_cancels, basis_defends) = strategy_counters
+            .map(StrategyTelemetryCounters::snapshot)
+            .unwrap_or((0, 0, 0, 0));
+        let bulk_total = bulk_valid + bulk_invalid;
+        let bulk_valid_pct = if bulk_total > 0 {
+            ((bulk_valid as f64 / bulk_total as f64) * 10000.0).round() / 100.0
+        } else {
+            0.0
+        };
 
         let mk_usd = |h: u64| {
             self.markout_usd_by_horizon
@@ -358,6 +424,18 @@ impl DualLedger {
             "exchange_equity_usd": exchange_equity.map(|v| v.round_dp(4).to_string()),
             "free_collateral_usd": free_collateral.map(|v| v.round_dp(4).to_string()),
             "rtt": rtt_map,
+            "async_rejects": {
+                "post_only_would_cross": self.async_reject_post_only_cross,
+                "order_not_found": self.async_reject_order_not_found,
+                "other": self.async_reject_other,
+            },
+            "bulk_defense": {
+                "valid_ticks": bulk_valid,
+                "invalid_ticks": bulk_invalid,
+                "valid_pct": bulk_valid_pct,
+                "jump_cancels": bulk_jump_cancels,
+                "basis_defends": basis_defends,
+            },
         })
     }
 }
@@ -386,6 +464,7 @@ pub fn spawn_ledger_task(
     ledger_path: PathBuf,
     arcus_store: Arc<ArcusMarketStore>,
     exec_state: Arc<RwLock<AccountExecutionState>>,
+    strategy_counters: Arc<StrategyTelemetryCounters>,
     mut event_rx: broadcast::Receiver<ExecEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -405,7 +484,12 @@ pub fn spawn_ledger_task(
                             let st = exec_state.read().await;
                             (st.account_equity, st.free_collateral)
                         };
-                        let summary = ledger.build_summary_entry(now_ms(), eq, free);
+                        let summary = ledger.build_summary_entry_with_counters(
+                            now_ms(),
+                            eq,
+                            free,
+                            Some(&strategy_counters),
+                        );
                         append_jsonl(&ledger_path, &summary);
                         info!(summary = %summary, "final dual-ledger summary flushed on shutdown");
                         break;
@@ -415,6 +499,9 @@ pub fn spawn_ledger_task(
                     match ev {
                         Ok(ExecEvent::RttSample { op, status, rtt_ms, .. }) => {
                             ledger.record_rtt(op, status, rtt_ms);
+                        }
+                        Ok(ExecEvent::OrderTerminal { status, rejection_reason, .. }) => {
+                            ledger.record_order_terminal(&status, rejection_reason.as_deref());
                         }
                         Ok(ExecEvent::LiveFill { fill, recv_ms }) => {
                             let mid_now = arcus_store
@@ -496,7 +583,12 @@ pub fn spawn_ledger_task(
                         let st = exec_state.read().await;
                         (st.account_equity, st.free_collateral)
                     };
-                    let summary = ledger.build_summary_entry(now_ms(), eq, free);
+                    let summary = ledger.build_summary_entry_with_counters(
+                        now_ms(),
+                        eq,
+                        free,
+                        Some(&strategy_counters),
+                    );
                     info!(summary = %summary, "periodic dual-ledger & RTT summary");
                     append_jsonl(&ledger_path, &summary);
                 }
@@ -587,5 +679,40 @@ mod tests {
         assert!((p.p50_ms - 50.0).abs() <= 1.0);
         assert!((p.p95_ms - 95.0).abs() <= 1.0);
         assert!((p.p99_ms - 99.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn summary_reports_uncapped_totals_async_rejects_and_bulk_defense() {
+        let mut ledger = DualLedger::default();
+        for _ in 0..1_050 {
+            ledger.record_rtt(ExecOpKind::PlaceOrder, 202, 8.0);
+        }
+        ledger.record_order_terminal("REJECTED", Some("POST_ONLY_WOULD_CROSS"));
+        ledger.record_order_terminal("REJECTED", Some("POST_ONLY_WOULD_CROSS"));
+        ledger.record_order_terminal("REJECTED", Some("ORDER_NOT_FOUND"));
+        ledger.record_order_terminal("REJECTED", Some("INSUFFICIENT_MARGIN"));
+
+        let counters = StrategyTelemetryCounters::default();
+        counters.bulk_valid_ticks.store(80, Ordering::Relaxed);
+        counters.bulk_invalid_ticks.store(20, Ordering::Relaxed);
+        counters.bulk_jump_cancels.store(7, Ordering::Relaxed);
+        counters.basis_defends.store(3, Ordering::Relaxed);
+
+        let summary = ledger.build_summary_entry_with_counters(
+            10_000,
+            Some(dec("100")),
+            Some(dec("100")),
+            Some(&counters),
+        );
+        assert_eq!(summary["rtt"]["placeOrder"]["n"], 1000);
+        assert_eq!(summary["rtt"]["placeOrder"]["total"], 1050);
+        assert_eq!(summary["async_rejects"]["post_only_would_cross"], 2);
+        assert_eq!(summary["async_rejects"]["order_not_found"], 1);
+        assert_eq!(summary["async_rejects"]["other"], 1);
+        assert_eq!(summary["bulk_defense"]["valid_ticks"], 80);
+        assert_eq!(summary["bulk_defense"]["invalid_ticks"], 20);
+        assert_eq!(summary["bulk_defense"]["valid_pct"], 80.0);
+        assert_eq!(summary["bulk_defense"]["jump_cancels"], 7);
+        assert_eq!(summary["bulk_defense"]["basis_defends"], 3);
     }
 }

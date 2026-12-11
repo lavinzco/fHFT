@@ -359,14 +359,24 @@ def compute_report(
 
     net_realized_ledger_usd = total_closed_pnl + total_funding_usd - total_fees
 
-    # Cancel pool burn estimate
-    n_place = int((rtt_latest.get("placeOrder") or {}).get("n") or 0)
-    n_cancel = int((rtt_latest.get("cancelOrder") or {}).get("n") or 0)
-    n_sc_arm = int((rtt_latest.get("scheduleCancelArm") or {}).get("n") or 0)
+    # Cancel pool burn estimate（优先使用累计 total，避免 rtt 滑动窗口 n=1000 截断）
+    place_rtt = rtt_latest.get("placeOrder") or {}
+    cancel_rtt = rtt_latest.get("cancelOrder") or {}
+    sc_rtt = rtt_latest.get("scheduleCancelArm") or {}
+    n_place = int(place_rtt.get("total") or place_rtt.get("n") or 0)
+    n_cancel = int(cancel_rtt.get("total") or cancel_rtt.get("n") or 0)
+    n_sc_arm = int(sc_rtt.get("total") or sc_rtt.get("n") or 0)
+    place_is_capped = ("total" not in place_rtt) and (int(place_rtt.get("n") or 0) >= 1000)
     total_rpc_errors = sum(int((v or {}).get("errors") or 0) for v in rtt_latest.values())
     cancels_per_min = (n_cancel / duration_mins) if duration_mins > 0 else 0.0
     places_per_min = (n_place / duration_mins) if duration_mins > 0 else 0.0
-    implied_async_rejects = max(0, n_place - n_cancel - (maker_fills + taker_fills))
+    async_rejects_summary = latest_summary.get("async_rejects")
+    bulk_defense_summary = latest_summary.get("bulk_defense")
+    implied_async_rejects = (
+        None
+        if place_is_capped
+        else max(0, n_place - n_cancel - (maker_fills + taker_fills))
+    )
 
     # 5. 100u -> 300u Gate Checklist
     total_fills = maker_fills + taker_fills
@@ -435,10 +445,14 @@ def compute_report(
         "by_session": dict(by_session),
         "execution": {
             "rtt": rtt_latest,
+            "places_total": n_place,
+            "cancels_total": n_cancel,
             "places_per_min": round(places_per_min, 2),
             "cancels_per_min": round(cancels_per_min, 2),
             "schedule_cancel_arms": n_sc_arm,
             "implied_async_rejects": implied_async_rejects,
+            "async_rejects": async_rejects_summary,
+            "bulk_defense": bulk_defense_summary,
             "total_rpc_errors": total_rpc_errors,
         },
         "log_audit": (
@@ -539,18 +553,39 @@ def render_text_report(r: Dict[str, Any]) -> str:
                 f"mk30={mk_bps:+.2f}bp (good={good_pct:.1f}%, N={int(s['mk30_total'])})"
             )
 
-    lines.append("\n[3] 执行 RTT、速率与撤单池消耗")
+    lines.append("\n[3] 执行 RTT、速率、异步拒单与 BULK 快锚防御")
     for op in ("placeOrder", "cancelOrder", "scheduleCancelArm"):
         st = ex["rtt"].get(op)
         if st:
+            tot = st.get("total", st["n"])
             lines.append(
-                f"  {op:<18}: n={st['n']:<5} err={st['errors']:<3} "
+                f"  {op:<18}: total={tot:<6} (win={st['n']:<4}) err={st['errors']:<3} "
                 f"P50={st['p50_ms']:.2f}ms P95={st['p95_ms']:.2f}ms P99={st['p99_ms']:.2f}ms"
             )
-    lines.append(
-        f"  频次估算: place={ex['places_per_min']:.1f}/min | cancel={ex['cancels_per_min']:.1f}/min "
-        f"| 估算异步拒单={ex['implied_async_rejects']}"
-    )
+    if ex.get("async_rejects"):
+        ar = ex["async_rejects"]
+        lines.append(
+            f"  频次与异步拒单: place={ex['places_per_min']:.1f}/min | cancel={ex['cancels_per_min']:.1f}/min "
+            f"| POST_ONLY_WOULD_CROSS={ar.get('post_only_would_cross', 0)} "
+            f"| ORDER_NOT_FOUND={ar.get('order_not_found', 0)} | other={ar.get('other', 0)}"
+        )
+    else:
+        est = (
+            "N/A(旧版n=1000截断)"
+            if ex["implied_async_rejects"] is None
+            else str(ex["implied_async_rejects"])
+        )
+        lines.append(
+            f"  频次估算: place={ex['places_per_min']:.1f}/min | cancel={ex['cancels_per_min']:.1f}/min "
+            f"| 估算异步拒单={est}"
+        )
+    if ex.get("bulk_defense"):
+        bd = ex["bulk_defense"]
+        lines.append(
+            f"  BULK 快锚防御 : valid={bd.get('valid_ticks', 0)} / invalid={bd.get('invalid_ticks', 0)} "
+            f"({bd.get('valid_pct', 0.0):.1f}%) | jump_cancels={bd.get('jump_cancels', 0)} "
+            f"| basis_defends={bd.get('basis_defends', 0)}"
+        )
 
     if r["log_audit"]:
         la = r["log_audit"]
@@ -672,8 +707,20 @@ def run_self_test() -> None:
             "exchange_equity_usd": "100.0040",
             "free_collateral_usd": "100.0040",
             "rtt": {
-                "placeOrder": {"n": 20, "errors": 0, "p50_ms": 8.1, "p95_ms": 15.2, "p99_ms": 19.0},
-                "cancelOrder": {"n": 10, "errors": 0, "p50_ms": 8.5, "p95_ms": 14.0, "p99_ms": 16.0},
+                "placeOrder": {"n": 1000, "total": 1250, "errors": 0, "p50_ms": 8.1, "p95_ms": 15.2, "p99_ms": 19.0},
+                "cancelOrder": {"n": 600, "total": 600, "errors": 0, "p50_ms": 8.5, "p95_ms": 14.0, "p99_ms": 16.0},
+            },
+            "async_rejects": {
+                "post_only_would_cross": 180,
+                "order_not_found": 5,
+                "other": 0,
+            },
+            "bulk_defense": {
+                "valid_ticks": 900,
+                "invalid_ticks": 100,
+                "valid_pct": 90.0,
+                "jump_cancels": 42,
+                "basis_defends": 15,
             },
         },
     ]
@@ -706,6 +753,9 @@ def run_self_test() -> None:
         assert rep["log_audit"]["min_cancel_pool_remaining"] == 39100
         assert rep["gates_100u_to_300u"]["equity_tracked_positive"] == "PASS"
         assert rep["gates_100u_to_300u"]["maker_fee_zero_bps"] == "PASS (0 bps)"
+        assert rep["execution"]["places_total"] == 1250
+        assert rep["execution"]["async_rejects"]["post_only_would_cross"] == 180
+        assert rep["execution"]["bulk_defense"]["jump_cancels"] == 42
         txt = render_text_report(rep)
         assert "Arcus RWA MM 实盘复盘报告" in txt
 

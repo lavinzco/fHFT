@@ -108,6 +108,7 @@ pub enum QuoteAction {
         ask: Option<DesiredOrder>,
         emergency_cancel_bid: bool,
         emergency_cancel_ask: bool,
+        basis_defend_triggered: bool,
         new_bid_cooldown_until_ms: u64,
         new_ask_cooldown_until_ms: u64,
         note: &'static str,
@@ -185,11 +186,13 @@ fn check_hard_halt(
     None
 }
 
-/// 按 0.0001（stepSize=1e-7 整数倍）量化下单量，并强校验 min_order_size 与 min_order_notional
+/// 按 0.0001（stepSize=1e-7 整数倍）量化下单量，并强校验 min_order_size 与 min_order_notional。
+/// 当 is_reducing_side=true 且当前仓位在单笔目标量 1.25x 以内时，直接对齐 abs_pos_qty 一次性平干净防灰尘仓。
 fn compute_order_qty(
     price: Decimal,
     target_notional_usd: Decimal,
     reduce_only: bool,
+    is_reducing_side: bool,
     abs_pos_qty: Decimal,
     spec: &MarketSpec,
 ) -> Option<Decimal> {
@@ -204,8 +207,19 @@ fn compute_order_qty(
         if abs_pos_qty <= Decimal::ZERO {
             return None;
         }
-        // 减仓单优先不超过当前持仓，避免反手；同时先按目标名义金额切片
-        let desired_raw = (target_notional_usd / price).min(abs_pos_qty);
+        // 减仓单优先不超过当前持仓，避免反手；若仓位接近单笔目标量（<=1.25x）则一次性对齐平干净
+        let raw_target_qty = target_notional_usd / price;
+        let close_all_thresh = raw_target_qty * Decimal::from_str("1.25").unwrap();
+        if abs_pos_qty <= close_all_thresh {
+            let full_steps =
+                (abs_pos_qty / spec.step_size).round_dp_with_strategy(0, RoundingStrategy::ToZero);
+            let full_q = (full_steps * spec.step_size).normalize();
+            if full_q >= spec.min_order_size && full_q * price >= spec.min_order_notional {
+                return Some(full_q);
+            }
+            return None;
+        }
+        let desired_raw = raw_target_qty.min(abs_pos_qty);
         let steps = (desired_raw / qty_unit).round_dp_with_strategy(0, RoundingStrategy::ToZero);
         let q = (steps * qty_unit).normalize();
         if q >= spec.min_order_size && q * price >= spec.min_order_notional {
@@ -223,6 +237,18 @@ fn compute_order_qty(
         }
     } else {
         let raw = target_notional_usd / price;
+        // 反向挂单且当前净持仓在 1.25x 单笔目标量以内：直接对齐 |pos| 一次性平干净，防每轮残留灰尘仓
+        if is_reducing_side && abs_pos_qty > Decimal::ZERO {
+            let close_all_thresh = raw * Decimal::from_str("1.25").unwrap();
+            if abs_pos_qty <= close_all_thresh {
+                let full_steps = (abs_pos_qty / spec.step_size)
+                    .round_dp_with_strategy(0, RoundingStrategy::ToZero);
+                let full_q = (full_steps * spec.step_size).normalize();
+                if full_q >= spec.min_order_size && full_q * price >= spec.min_order_notional {
+                    return Some(full_q);
+                }
+            }
+        }
         let steps = (raw / qty_unit).round_dp_with_strategy(0, RoundingStrategy::AwayFromZero);
         let mut q = (steps * qty_unit).normalize();
         if q < spec.min_order_size {
@@ -276,6 +302,7 @@ pub fn compute_quotes(
             ask: None,
             emergency_cancel_bid: true,
             emergency_cancel_ask: true,
+            basis_defend_triggered: false,
             new_bid_cooldown_until_ms: state.bid_cooldown_until_ms,
             new_ask_cooldown_until_ms: state.ask_cooldown_until_ms,
             note: "ABNORMAL_WIDE_SPREAD",
@@ -391,16 +418,19 @@ pub fn compute_quotes(
         }
     }
 
-    // 8. 60s 基差 EMA 残差防御偏斜（>= 1.0 bps 时受威胁侧退 1 tick）
+    // 8. 60s 基差 EMA 残差防御偏斜（>= basis_defend_bps 时受威胁侧退 1 tick）
+    let mut basis_defend_triggered = false;
     if let (Some(b), Some(ema_bps)) = (valid_bulk, state.basis_ema_bps) {
         let basis_bps = ((b.mid - mid) / mid) * Decimal::from(10_000);
         let residual_bps = basis_bps - ema_bps;
         if residual_bps >= mkt_cfg.basis_defend_bps {
             // BULK 相对偏强，卖侧受威胁
             ask_px += tick;
+            basis_defend_triggered = true;
         } else if residual_bps <= -mkt_cfg.basis_defend_bps {
             // BULK 相对偏弱，买侧受威胁
             bid_px -= tick;
+            basis_defend_triggered = true;
         }
     }
 
@@ -435,25 +465,37 @@ pub fn compute_quotes(
     // 10. 量化数量并生成最终 DesiredOrder
     let abs_pos = state.position_qty.abs();
     let bid_order = if allow_bid {
-        compute_order_qty(bid_px, mkt_cfg.order_notional_usd, bid_reduce_only, abs_pos, spec).map(
-            |qty| DesiredOrder {
-                price: bid_px,
-                qty,
-                reduce_only: bid_reduce_only,
-            },
+        compute_order_qty(
+            bid_px,
+            mkt_cfg.order_notional_usd,
+            bid_reduce_only,
+            !bid_is_opening,
+            abs_pos,
+            spec,
         )
+        .map(|qty| DesiredOrder {
+            price: bid_px,
+            qty,
+            reduce_only: bid_reduce_only,
+        })
     } else {
         None
     };
 
     let ask_order = if allow_ask {
-        compute_order_qty(ask_px, mkt_cfg.order_notional_usd, ask_reduce_only, abs_pos, spec).map(
-            |qty| DesiredOrder {
-                price: ask_px,
-                qty,
-                reduce_only: ask_reduce_only,
-            },
+        compute_order_qty(
+            ask_px,
+            mkt_cfg.order_notional_usd,
+            ask_reduce_only,
+            !ask_is_opening,
+            abs_pos,
+            spec,
         )
+        .map(|qty| DesiredOrder {
+            price: ask_px,
+            qty,
+            reduce_only: ask_reduce_only,
+        })
     } else {
         None
     };
@@ -475,6 +517,7 @@ pub fn compute_quotes(
         ask: ask_order,
         emergency_cancel_bid,
         emergency_cancel_ask,
+        basis_defend_triggered,
         new_bid_cooldown_until_ms: new_bid_cd,
         new_ask_cooldown_until_ms: new_ask_cd,
         note,
@@ -809,6 +852,60 @@ mod tests {
             QuoteAction::Quote { bid, ask, .. } => {
                 assert!(bid.is_none());
                 assert!(ask.is_none());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reducing_side_snaps_to_exact_position_to_prevent_dust() {
+        let book = ArcusBookTop {
+            best_bid: dec("45.00"),
+            best_ask: dec("45.01"),
+            best_bid_size: dec("50"),
+            best_ask_size: dec("50"),
+            age_ms: 10,
+        };
+        let mut cfg = crcl_cfg();
+        cfg.order_notional_usd = dec("8"); // target qty ~= 0.1778
+        let mut st = flat_state();
+        // 持有多头 0.1791（价格上涨前开仓），<= 1.25 * 0.1778，卖侧应直接对齐 0.1791 一次平干净
+        st.position_qty = dec("0.1791");
+
+        let act = compute_quotes(
+            &crcl_spec(),
+            &cfg,
+            &risk_cfg(),
+            &bulk_filter(),
+            &healthy_rth_guard(),
+            &book,
+            None,
+            &st,
+        );
+        match act {
+            QuoteAction::Quote { ask, .. } => {
+                let a = ask.unwrap();
+                assert_eq!(a.qty, dec("0.1791"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // 若持仓远大于 1.25x 单笔目标量（例如 0.50），则仍按单笔切片不一次性全挂
+        st.position_qty = dec("0.50");
+        let act_large = compute_quotes(
+            &crcl_spec(),
+            &cfg,
+            &risk_cfg(),
+            &bulk_filter(),
+            &healthy_rth_guard(),
+            &book,
+            None,
+            &st,
+        );
+        match act_large {
+            QuoteAction::Quote { ask, .. } => {
+                let a = ask.unwrap();
+                assert!(a.qty < dec("0.20"));
             }
             other => panic!("unexpected action: {other:?}"),
         }
