@@ -28,6 +28,10 @@ fn is_post_only_would_cross(reason: Option<&str>) -> bool {
     reason.is_some_and(|r| r.to_ascii_uppercase().contains("POST_ONLY_WOULD_CROSS"))
 }
 
+fn is_order_not_found(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| r.to_ascii_uppercase().contains("ORDER_NOT_FOUND"))
+}
+
 #[derive(Debug, Default)]
 struct PerMarketRuntime {
     basis_ema_bps: Option<Decimal>,
@@ -211,6 +215,13 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                                     backoff_ms = POST_ONLY_CROSS_BACKOFF_MS,
                                     reason = ?rejection_reason,
                                     "POST_ONLY_WOULD_CROSS; applying single-side short backoff"
+                                );
+                            } else if is_order_not_found(rejection_reason.as_deref()) {
+                                debug!(
+                                    market_id,
+                                    ?side,
+                                    reason = ?rejection_reason,
+                                    "ORDER_NOT_FOUND cancel race (order already terminal)"
                                 );
                             } else {
                                 warn!(market_id, ?side, reason = ?rejection_reason, "order rejected by matching engine");

@@ -805,6 +805,7 @@ impl AccountExecutionState {
         }
         let eq = contents
             .get("accountEquity")
+            .or_else(|| contents.get("equity"))
             .and_then(Value::as_str)
             .and_then(|s| Decimal::from_str(s).ok())?;
         let free = contents
@@ -1608,10 +1609,18 @@ pub fn spawn_arcus_account_rest_poller_task(
                         Ok(resp) if resp.status().is_success() => {
                             if let Ok(v) = resp.json::<Value>().await {
                                 if let Some(acct_obj) = extract_account_payload(&v, creds.account_index) {
-                                    let ev = state
-                                        .write()
-                                        .await
-                                        .apply_account_snapshot(acct_obj, now_ms());
+                                    let (ev, latest_eq) = {
+                                        let mut st = state.write().await;
+                                        let ev = st.apply_account_snapshot(acct_obj, now_ms());
+                                        (ev, st.account_equity)
+                                    };
+                                    if latest_eq.is_some_and(|e| e <= Decimal::ZERO) {
+                                        warn!(
+                                            account_index = creds.account_index,
+                                            equity = %latest_eq.unwrap(),
+                                            "REST /v1/account equity is zero; check ARCUS_ACCOUNT_INDEX or subaccount funding"
+                                        );
+                                    }
                                     if let Some(ev) = ev {
                                         if let ExecEvent::HardStopLossTriggered { ref reason, .. } = ev {
                                             let _ = cmd_tx
@@ -2293,5 +2302,30 @@ mod tests {
         // 断线重置后重新阻塞
         state.write().await.reset_ws_session();
         assert!(!state.read().await.is_ready_for_quoting());
+    }
+
+    #[test]
+    fn rest_account_snapshot_parses_equity_field_and_drives_stop_loss() {
+        let mut st = AccountExecutionState::new(dec("2.5"), dec("5.0"));
+        let rest_acct = json!({
+            "accountIndex": 0,
+            "netQuoteBalance": "300.005038311",
+            "equity": "300.005038311",
+            "freeCollateral": "300.005038311",
+            "netDeposits": "-50.27"
+        });
+        assert!(st.apply_account_snapshot(&rest_acct, 1_000).is_none());
+        assert_eq!(st.account_equity, Some(dec("300.005038311")));
+        assert_eq!(st.free_collateral, Some(dec("300.005038311")));
+
+        // 权益回撤超过 -$2.5 必须触发小时硬止损
+        let rest_acct_loss = json!({
+            "accountIndex": 0,
+            "equity": "297.40",
+            "freeCollateral": "297.40",
+            "netDeposits": "-50.27"
+        });
+        let ev = st.apply_account_snapshot(&rest_acct_loss, 60_000);
+        assert!(matches!(ev, Some(ExecEvent::HardStopLossTriggered { .. })));
     }
 }
