@@ -18,6 +18,7 @@ fHFT/
 └── scripts/
     ├── arcus_review.py            # Arcus RWA MM 实盘双账本、Markout 好/毒单拆解与 100u->300u 门禁复盘脚本
     ├── daily_review.py            # BulkHFT 每日实盘复盘、时段拆解与 Phase 1 8 维微观归因脚本
+    ├── probe_lighter_tokyo.py     # 东京节点到 Lighter 主网 WS 盘口单向延迟只读测速探针（零依赖）
     └── us500_lead_lag_offline.py  # US500 (BULK + Lighter) 双录离线异步核交叉相关 Lead-Lag 定标脚本
 ```
 
