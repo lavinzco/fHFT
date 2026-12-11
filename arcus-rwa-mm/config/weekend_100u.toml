@@ -15,7 +15,7 @@ hourly_stop_loss_usd = "2.5"
 daily_stop_loss_usd = "5.0"
 trading_bound_min_buffer_pct = "0.005"
 arcus_bbo_max_age_ms = 800
-outside_rth_reduce_only = true
+outside_rth_reduce_only = false
 
 [bulk_filter]
 max_age_ms = 400

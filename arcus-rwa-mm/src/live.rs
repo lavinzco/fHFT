@@ -416,7 +416,7 @@ async fn evaluate_market(
 
     let (pos_qty, holding_secs, other_abs_notional) = {
         let st = exec_state.read().await;
-        if !st.ws_ready || st.halted_reason.is_some() {
+        if !st.is_ready_for_quoting() || st.halted_reason.is_some() {
             return;
         }
         (

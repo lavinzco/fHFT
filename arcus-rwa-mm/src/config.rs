@@ -169,6 +169,7 @@ mod tests {
         assert_eq!(w100.risk.max_combined_notional_usd, Decimal::from(55));
         assert_eq!(w100.risk.hourly_stop_loss_usd, Decimal::from_str("2.5").unwrap());
         assert_eq!(w100.risk.daily_stop_loss_usd, Decimal::from_str("5.0").unwrap());
+        assert!(!w100.risk.outside_rth_reduce_only);
         assert_eq!(w100.markets.len(), 1);
         assert_eq!(w100.markets[0].symbol, "CRCL-USD");
         assert_eq!(w100.markets[0].min_requote_ms, 1500);

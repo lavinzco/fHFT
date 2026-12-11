@@ -592,30 +592,37 @@ pub fn spawn_arcus_rest_poller_task(
     })
 }
 
-/// 检查 /v1/rateLimit 返回中的剩余额度，低于 20% 或低于 100 时发低水位告警
-fn warn_if_rate_limit_low(val: &Value) {
-    fn inspect(node: &Value, path: &str) {
+/// 检查 /v1/rateLimit 返回中的剩余额度，低于 20% 或低于 100（或处于冷却 nextAvailableMs > 0）时发低水位告警
+/// 兼容 Arcus 真实结构 `{"cancel":{"cap":40000,"used":0,"nextAvailableMs":0},"order":{...}}` 及 `remaining`/`limit` 结构
+fn find_low_rate_limit_pools(val: &Value) -> Vec<(String, u64, Option<u64>, u64)> {
+    fn inspect(node: &Value, path: &str, out: &mut Vec<(String, u64, Option<u64>, u64)>) {
         let Some(obj) = node.as_object() else {
             return;
         };
-        let remaining = obj
-            .get("remaining")
-            .or_else(|| obj.get("remainingCapacity"))
-            .and_then(Value::as_u64);
-        let limit = obj
-            .get("limit")
+        let cap = obj
+            .get("cap")
+            .or_else(|| obj.get("limit"))
             .or_else(|| obj.get("capacity"))
             .or_else(|| obj.get("maxCapacity"))
             .and_then(Value::as_u64);
+        let used = obj.get("used").and_then(Value::as_u64);
+        let remaining = obj
+            .get("remaining")
+            .or_else(|| obj.get("remainingCapacity"))
+            .and_then(Value::as_u64)
+            .or_else(|| match (cap, used) {
+                (Some(c), Some(u)) => Some(c.saturating_sub(u)),
+                _ => None,
+            });
+        let next_avail_ms = obj
+            .get("nextAvailableMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
         if let Some(rem) = remaining {
-            let low_by_ratio = limit.is_some_and(|lim| lim > 0 && rem * 5 <= lim);
-            if rem < 100 || low_by_ratio {
-                warn!(
-                    pool = path,
-                    remaining = rem,
-                    limit = ?limit,
-                    "Arcus rate limit low watermark alert"
-                );
+            let low_by_ratio = cap.is_some_and(|lim| lim > 0 && rem * 5 <= lim);
+            if rem < 100 || low_by_ratio || next_avail_ms > 0 {
+                out.push((path.to_owned(), rem, cap, next_avail_ms));
             }
         }
         for (k, child) in obj {
@@ -625,11 +632,25 @@ fn warn_if_rate_limit_low(val: &Value) {
                 } else {
                     format!("{path}.{k}")
                 };
-                inspect(child, &next_path);
+                inspect(child, &next_path, out);
             }
         }
     }
-    inspect(val, "root");
+    let mut alerts = Vec::new();
+    inspect(val, "root", &mut alerts);
+    alerts
+}
+
+fn warn_if_rate_limit_low(val: &Value) {
+    for (pool, remaining, cap, next_available_ms) in find_low_rate_limit_pools(val) {
+        warn!(
+            pool,
+            remaining,
+            cap = ?cap,
+            next_available_ms,
+            "Arcus rate limit low watermark alert"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -893,5 +914,27 @@ mod tests {
         store.touch_ws_rx(60_040).await;
         assert_eq!(stored_delivery_lag(&store, 19).await, 40);
         assert_eq!(store.get_book_top(19, 60_040).await.unwrap().age_ms, 40);
+    }
+
+    #[test]
+    fn rate_limit_low_watermark_handles_arcus_cap_and_used_schema() {
+        // 正常满额不告警
+        let healthy = json!({
+            "accountIndex": 1,
+            "cancel": { "cap": 40000, "used": 1000, "nextAvailableMs": 0 },
+            "order": { "cap": 20000, "used": 500, "nextAvailableMs": 0 }
+        });
+        assert!(find_low_rate_limit_pools(&healthy).is_empty());
+
+        // cancel 消耗超过 80%（剩余 <= 20%）或 order 触发 nextAvailableMs > 0 均必须告警
+        let low = json!({
+            "accountIndex": 1,
+            "cancel": { "cap": 40000, "used": 33000, "nextAvailableMs": 0 },
+            "order": { "cap": 20000, "used": 100, "nextAvailableMs": 500 }
+        });
+        let alerts = find_low_rate_limit_pools(&low);
+        assert_eq!(alerts.len(), 2);
+        assert!(alerts.iter().any(|(p, rem, cap, _)| p == "root.cancel" && *rem == 7000 && *cap == Some(40000)));
+        assert!(alerts.iter().any(|(p, _, _, next_ms)| p == "root.order" && *next_ms == 500));
     }
 }

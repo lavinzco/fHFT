@@ -173,6 +173,7 @@ pub struct OrderRecord {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrdersSnapshotContents {
+    #[serde(default)]
     pub is_snapshot: bool,
     #[serde(default)]
     pub open_orders: Vec<OrderRecord>,

@@ -364,6 +364,8 @@ pub struct AccountExecutionState {
     pub net_deposits: Option<Decimal>,
     pub place_backoff_until_ms: u64,
     pub ws_ready: bool,
+    pub orders_synced: bool,
+    pub positions_synced: bool,
     pub halted_reason: Option<String>,
     client_seq: u64,
 }
@@ -381,9 +383,22 @@ impl AccountExecutionState {
             net_deposits: None,
             place_backoff_until_ms: 0,
             ws_ready: false,
+            orders_synced: false,
+            positions_synced: false,
             halted_reason: None,
             client_seq: 1,
         }
+    }
+
+    /// 私有 WS 连上且 orders + positions 首帧快照均已同步后，才允许对外报价，防止带仓重启重挂
+    pub fn is_ready_for_quoting(&self) -> bool {
+        self.ws_ready && self.orders_synced && self.positions_synced
+    }
+
+    pub fn reset_ws_session(&mut self) {
+        self.ws_ready = false;
+        self.orders_synced = false;
+        self.positions_synced = false;
     }
 
     pub fn next_client_id(&mut self, market_id: u32, side: Side, now_ms: u64) -> String {
@@ -458,7 +473,7 @@ impl AccountExecutionState {
         min_requote_ms: u64,
         now_ms: u64,
     ) -> Option<ExecCommand> {
-        if !self.ws_ready {
+        if !self.is_ready_for_quoting() {
             return None;
         }
         self.expire_stale_pending(now_ms);
@@ -611,6 +626,7 @@ impl AccountExecutionState {
     /// 处理 orders 频道快照（严格只载入 openOrders，严禁合并 recentClosedOrders）
     pub fn apply_orders_snapshot(&mut self, snap: OrdersSnapshotContents, now_ms: u64) {
         self.orders.clear();
+        self.orders_synced = true;
         for rec in snap.open_orders {
             if !rec.status.eq_ignore_ascii_case("OPEN") {
                 continue;
@@ -720,6 +736,9 @@ impl AccountExecutionState {
         payload: PositionsPayload,
         now_ms: u64,
     ) -> Vec<ExecEvent> {
+        if is_snapshot {
+            self.positions_synced = true;
+        }
         let mut events = Vec::new();
         let rows: Vec<PositionRecord> = match payload {
             PositionsPayload::SnapshotMap(map) => {
@@ -974,12 +993,17 @@ pub fn spawn_arcus_exec_ws_task(
                         continue;
                     }
 
-                    state.write().await.ws_ready = true;
+                    {
+                        let mut st = state.write().await;
+                        st.ws_ready = true;
+                        st.orders_synced = false;
+                        st.positions_synced = false;
+                    }
                     info!(
                         sc_ttl_secs,
                         sc_refresh_secs,
                         max_inflight,
-                        "Arcus private execution WS ready"
+                        "Arcus private execution WS connected; waiting for orders & positions snapshots"
                     );
 
                     let rotate_sleep = tokio::time::sleep(rotate_dur);
@@ -1158,7 +1182,7 @@ pub fn spawn_arcus_exec_ws_task(
                         }
                     }
 
-                    state.write().await.ws_ready = false;
+                    state.write().await.reset_ws_session();
                     if should_exit_process {
                         info!("Arcus exec WS task stopped cleanly");
                         break;
@@ -1500,7 +1524,7 @@ async fn graceful_cleanup(
     inflight: &mut HashMap<u64, InflightReq>,
     use_cancel_all: bool,
 ) {
-    state.write().await.ws_ready = false;
+    state.write().await.reset_ws_session();
 
     if use_cancel_all {
         if let Err(e) = send_cancel_all_orders(ws, signer, creds, next_req_id, inflight).await {
@@ -1753,12 +1777,20 @@ async fn handle_inbound_exec_msg(
             if msg_type == "subscribed"
                 || contents.get("isSnapshot").and_then(Value::as_bool) == Some(true)
             {
+                let mut st = state.write().await;
+                let was_ready = st.is_ready_for_quoting();
                 if let Ok(snap) = serde_json::from_value::<OrdersSnapshotContents>(contents.clone())
                 {
                     let n_open = snap.open_orders.len();
                     let n_closed = snap.recent_closed_orders.len();
-                    state.write().await.apply_orders_snapshot(snap, recv_ms);
+                    st.apply_orders_snapshot(snap, recv_ms);
                     info!(open = n_open, recent_closed_ignored = n_closed, "orders snapshot loaded");
+                } else {
+                    st.orders_synced = true;
+                    info!("orders subscribed snapshot loaded (empty)");
+                }
+                if !was_ready && st.is_ready_for_quoting() {
+                    info!("Arcus private WS initial snapshots synced (orders + positions); quoting enabled");
                 }
             } else if msg_type == "channel_data" {
                 if let Ok(rec) = serde_json::from_value::<OrderRecord>(contents.clone()) {
@@ -1771,16 +1803,24 @@ async fn handle_inbound_exec_msg(
         "positions" => {
             let is_snap = msg_type == "subscribed"
                 || contents.get("isSnapshot").and_then(Value::as_bool) == Some(true);
+            let mut st = state.write().await;
+            let was_ready = st.is_ready_for_quoting();
+            let mut events = Vec::new();
             if let Some(pos_val) = contents.get("positions") {
                 if let Ok(payload) = serde_json::from_value::<PositionsPayload>(pos_val.clone()) {
-                    let events = state
-                        .write()
-                        .await
-                        .apply_positions_payload(is_snap, payload, recv_ms);
-                    for ev in events {
-                        let _ = event_tx.send(ev);
-                    }
+                    events = st.apply_positions_payload(is_snap, payload, recv_ms);
+                } else if is_snap {
+                    st.positions_synced = true;
                 }
+            } else if is_snap {
+                st.positions_synced = true;
+            }
+            if !was_ready && st.is_ready_for_quoting() {
+                info!("Arcus private WS initial snapshots synced (orders + positions); quoting enabled");
+            }
+            drop(st);
+            for ev in events {
+                let _ = event_tx.send(ev);
             }
         }
         "userFills" => {
@@ -1948,6 +1988,8 @@ mod tests {
     fn reconcile_enforces_deadband_but_bypasses_for_emergency_cancel() {
         let mut st = AccountExecutionState::new(dec("7.5"), dec("15.0"));
         st.ws_ready = true;
+        st.orders_synced = true;
+        st.positions_synced = true;
         let spec = crcl_spec();
 
         let order1 = DesiredOrder {
@@ -2076,6 +2118,8 @@ mod tests {
     fn market_id_zero_terminal_reject_sweeps_all_markets_and_clears_slot() {
         let mut st = AccountExecutionState::new(dec("2.5"), dec("5.0"));
         st.ws_ready = true;
+        st.orders_synced = true;
+        st.positions_synced = true;
         let spec = crcl_spec();
         let cmd = st.reconcile_side(
             &spec,
@@ -2146,6 +2190,8 @@ mod tests {
         {
             let mut st = state.write().await;
             st.ws_ready = true;
+            st.orders_synced = true;
+            st.positions_synced = true;
             let spec = crcl_spec();
             st.reconcile_side(
                 &spec,
@@ -2212,5 +2258,40 @@ mod tests {
         });
         handle_inbound_exec_msg(&right_sub, 1_030, 0, &state, &mut inflight, &event_tx).await;
         assert_eq!(state.read().await.account_equity, Some(dec("100.0")));
+    }
+
+    #[tokio::test]
+    async fn quoting_blocked_until_both_orders_and_positions_snapshots_sync() {
+        let state = Arc::new(RwLock::new(AccountExecutionState::new(
+            dec("2.5"),
+            dec("5.0"),
+        )));
+        state.write().await.ws_ready = true;
+        assert!(!state.read().await.is_ready_for_quoting());
+
+        let (event_tx, _rx) = broadcast::channel::<ExecEvent>(8);
+        let mut inflight = HashMap::new();
+
+        // 仅收到 orders 快照时仍未就绪
+        let orders_sub = json!({
+            "type": "subscribed",
+            "channel": "orders",
+            "contents": { "isSnapshot": true, "openOrders": [], "recentClosedOrders": [] }
+        });
+        handle_inbound_exec_msg(&orders_sub, 1_000, 1, &state, &mut inflight, &event_tx).await;
+        assert!(!state.read().await.is_ready_for_quoting());
+
+        // 收到 positions 快照后才正式放行报价
+        let pos_sub = json!({
+            "type": "subscribed",
+            "channel": "positions",
+            "contents": { "isSnapshot": true, "positions": {} }
+        });
+        handle_inbound_exec_msg(&pos_sub, 1_010, 1, &state, &mut inflight, &event_tx).await;
+        assert!(state.read().await.is_ready_for_quoting());
+
+        // 断线重置后重新阻塞
+        state.write().await.reset_ws_session();
+        assert!(!state.read().await.is_ready_for_quoting());
     }
 }
