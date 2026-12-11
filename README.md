@@ -16,6 +16,7 @@ fHFT/
 │   ├── bulk-mm/                   # 【冻结】BULK 加密微网格 Shadow
 │   └── bulk-probe/                # 【冻结】BULK 探针工具
 └── scripts/
+    ├── arcus_review.py            # Arcus RWA MM 实盘双账本、Markout 好/毒单拆解与 100u->300u 门禁复盘脚本
     ├── daily_review.py            # BulkHFT 每日实盘复盘、时段拆解与 Phase 1 8 维微观归因脚本
     └── us500_lead_lag_offline.py  # US500 (BULK + Lighter) 双录离线异步核交叉相关 Lead-Lag 定标脚本
 ```
@@ -35,6 +36,7 @@ cargo build --release --manifest-path arcus-rwa-mm/Cargo.toml
 cargo +stable test --workspace
 
 # 4. 日报归因与离线双录 Lead-Lag 脚本自检
+python3 scripts/arcus_review.py --self-test
 python3 scripts/daily_review.py --self-test
 python3 scripts/us500_lead_lag_offline.py --self-test
 ```
