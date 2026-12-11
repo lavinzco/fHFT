@@ -126,21 +126,27 @@ pub fn compute_rtt_percentiles(samples: &VecDeque<f64>) -> Option<RttPercentiles
     })
 }
 
-/// 策略热路径无锁原子计数器（统计 BULK 快锚有效率、跳价撤单与基差防御触发次数）
+/// 策略热路径无锁原子计数器（统计 BULK / Lighter 双快锚有效率、跳价撤单与基差防御触发次数）
 #[derive(Debug, Default)]
 pub struct StrategyTelemetryCounters {
     pub bulk_valid_ticks: AtomicU64,
     pub bulk_invalid_ticks: AtomicU64,
     pub bulk_jump_cancels: AtomicU64,
+    pub lighter_valid_ticks: AtomicU64,
+    pub lighter_invalid_ticks: AtomicU64,
+    pub lighter_jump_cancels: AtomicU64,
     pub basis_defends: AtomicU64,
 }
 
 impl StrategyTelemetryCounters {
-    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+    pub fn snapshot(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
         (
             self.bulk_valid_ticks.load(Ordering::Relaxed),
             self.bulk_invalid_ticks.load(Ordering::Relaxed),
             self.bulk_jump_cancels.load(Ordering::Relaxed),
+            self.lighter_valid_ticks.load(Ordering::Relaxed),
+            self.lighter_invalid_ticks.load(Ordering::Relaxed),
+            self.lighter_jump_cancels.load(Ordering::Relaxed),
             self.basis_defends.load(Ordering::Relaxed),
         )
     }
@@ -382,12 +388,26 @@ impl DualLedger {
             }
         }
 
-        let (bulk_valid, bulk_invalid, bulk_jump_cancels, basis_defends) = strategy_counters
+        let (
+            bulk_valid,
+            bulk_invalid,
+            bulk_jump_cancels,
+            lighter_valid,
+            lighter_invalid,
+            lighter_jump_cancels,
+            basis_defends,
+        ) = strategy_counters
             .map(StrategyTelemetryCounters::snapshot)
-            .unwrap_or((0, 0, 0, 0));
+            .unwrap_or((0, 0, 0, 0, 0, 0, 0));
         let bulk_total = bulk_valid + bulk_invalid;
         let bulk_valid_pct = if bulk_total > 0 {
             ((bulk_valid as f64 / bulk_total as f64) * 10000.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let lighter_total = lighter_valid + lighter_invalid;
+        let lighter_valid_pct = if lighter_total > 0 {
+            ((lighter_valid as f64 / lighter_total as f64) * 10000.0).round() / 100.0
         } else {
             0.0
         };
@@ -435,6 +455,12 @@ impl DualLedger {
                 "valid_pct": bulk_valid_pct,
                 "jump_cancels": bulk_jump_cancels,
                 "basis_defends": basis_defends,
+            },
+            "lighter_defense": {
+                "valid_ticks": lighter_valid,
+                "invalid_ticks": lighter_invalid,
+                "valid_pct": lighter_valid_pct,
+                "jump_cancels": lighter_jump_cancels,
             },
         })
     }

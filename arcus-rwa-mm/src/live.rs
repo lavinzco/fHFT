@@ -9,9 +9,14 @@ use crate::marketdata::arcus_ws::{
     spawn_arcus_public_ws_task, spawn_arcus_rest_poller_task, ArcusMarketStore,
 };
 use crate::marketdata::bulk_ws::{spawn_bulk_ws_task, BulkMarketStore, BULK_MAINNET_WS_URL};
+use crate::marketdata::lighter_ws::{
+    spawn_lighter_ws_task, LighterMarketStore, LIGHTER_MAINNET_REST_DETAILS_URL,
+    LIGHTER_MAINNET_WS_URL,
+};
 use crate::marketdata::{now_ms, MarketWake};
 use crate::strategy::quote_engine::{
-    compute_quotes, is_bulk_signal_valid, update_basis_ema, InventoryAndSignalState, QuoteAction,
+    compute_quotes_dual_anchor, is_bulk_signal_valid, update_basis_ema, InventoryAndSignalState,
+    QuoteAction,
 };
 use crate::telemetry::ledger::{spawn_ledger_task, StrategyTelemetryCounters};
 use anyhow::{anyhow, Result};
@@ -85,6 +90,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
     }
 
     let bulk_store = BulkMarketStore::new(&symbols);
+    let lighter_store = LighterMarketStore::new(&symbols);
     let exec_state = Arc::new(RwLock::new(AccountExecutionState::new(
         cfg.risk.hourly_stop_loss_usd,
         cfg.risk.daily_stop_loss_usd,
@@ -124,6 +130,13 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         BULK_MAINNET_WS_URL.to_owned(),
         symbols.clone(),
         bulk_store.clone(),
+        wake_tx.clone(),
+    );
+    let lighter_ws_handle = spawn_lighter_ws_task(
+        LIGHTER_MAINNET_REST_DETAILS_URL.to_owned(),
+        LIGHTER_MAINNET_WS_URL.to_owned(),
+        symbols.clone(),
+        lighter_store.clone(),
         wake_tx.clone(),
     );
     let rest_poller_handle =
@@ -237,6 +250,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                             &all_market_ids,
                             &arcus_store,
                             &bulk_store,
+                            &lighter_store,
                             &exec_state,
                             &mut per_market,
                             &strategy_counters,
@@ -252,6 +266,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                             &all_market_ids,
                             &arcus_store,
                             &bulk_store,
+                            &lighter_store,
                             &exec_state,
                             &mut per_market,
                             &strategy_counters,
@@ -277,13 +292,14 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                             &all_market_ids,
                             &arcus_store,
                             &bulk_store,
+                            &lighter_store,
                             &exec_state,
                             &mut per_market,
                             &strategy_counters,
                             &cmd_tx,
                         ).await;
                     }
-                    Ok(MarketWake::BulkTick { symbol }) => {
+                    Ok(MarketWake::BulkTick { symbol }) | Ok(MarketWake::LighterTick { symbol }) => {
                         if let Some(&market_id) = symbol_to_id.get(&symbol) {
                             evaluate_market(
                                 market_id,
@@ -292,6 +308,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                                 &all_market_ids,
                                 &arcus_store,
                                 &bulk_store,
+                                &lighter_store,
                                 &exec_state,
                                 &mut per_market,
                                 &strategy_counters,
@@ -309,6 +326,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                                 &all_market_ids,
                                 &arcus_store,
                                 &bulk_store,
+                                &lighter_store,
                                 &exec_state,
                                 &mut per_market,
                                 &strategy_counters,
@@ -329,6 +347,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                         &all_market_ids,
                         &arcus_store,
                         &bulk_store,
+                        &lighter_store,
                         &exec_state,
                         &mut per_market,
                         &strategy_counters,
@@ -348,6 +367,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
     let _ = tokio::time::timeout(Duration::from_secs(2), ledger_handle).await;
     public_ws_handle.abort();
     bulk_ws_handle.abort();
+    lighter_ws_handle.abort();
     rest_poller_handle.abort();
     account_rest_poller_handle.abort();
 
@@ -363,6 +383,7 @@ async fn evaluate_market(
     all_market_ids: &[u32],
     arcus_store: &Arc<ArcusMarketStore>,
     bulk_store: &Arc<BulkMarketStore>,
+    lighter_store: &Arc<LighterMarketStore>,
     exec_state: &Arc<RwLock<AccountExecutionState>>,
     per_market: &mut HashMap<u32, PerMarketRuntime>,
     strategy_counters: &Arc<StrategyTelemetryCounters>,
@@ -400,36 +421,57 @@ async fn evaluate_market(
     };
 
     let bulk_opt = bulk_store.get_signal(&mkt_cfg.symbol, ts_ms).await;
+    let lighter_opt = lighter_store.get_signal(&mkt_cfg.symbol, ts_ms).await;
     let rt = per_market.entry(market_id).or_default();
 
-    // 更新 60s 滚动基差 EMA（仅当 BULK 信号通过异常过滤时更新），并记录有效/无效遥测
-    if let Some(ref b) = bulk_opt {
-        if is_bulk_signal_valid(b, &cfg.bulk_filter) {
-            strategy_counters
-                .bulk_valid_ticks
-                .fetch_add(1, Ordering::Relaxed);
-            let dt_secs = if rt.last_basis_update_ms == 0 {
-                0.0
-            } else {
-                ts_ms.saturating_sub(rt.last_basis_update_ms) as f64 / 1_000.0
-            };
-            rt.basis_ema_bps = update_basis_ema(
-                rt.basis_ema_bps,
-                b.mid,
-                book.mid(),
-                dt_secs,
-                mkt_cfg.basis_ema_window_secs,
-            );
-            rt.last_basis_update_ms = ts_ms;
-        } else {
-            strategy_counters
-                .bulk_invalid_ticks
-                .fetch_add(1, Ordering::Relaxed);
-        }
+    let bulk_valid = bulk_opt
+        .as_ref()
+        .is_some_and(|b| is_bulk_signal_valid(b, &cfg.bulk_filter));
+    if bulk_valid {
+        strategy_counters
+            .bulk_valid_ticks
+            .fetch_add(1, Ordering::Relaxed);
     } else {
         strategy_counters
             .bulk_invalid_ticks
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    let lighter_valid = lighter_opt
+        .as_ref()
+        .is_some_and(|l| is_bulk_signal_valid(l, &cfg.bulk_filter));
+    if lighter_valid {
+        strategy_counters
+            .lighter_valid_ticks
+            .fetch_add(1, Ordering::Relaxed);
+    } else {
+        strategy_counters
+            .lighter_invalid_ticks
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    // 更新 60s 滚动基差 EMA（优先使用通过过滤的 BULK，否则回退 Lighter）
+    let anchor_for_ema = if bulk_valid {
+        bulk_opt.as_ref()
+    } else if lighter_valid {
+        lighter_opt.as_ref()
+    } else {
+        None
+    };
+    if let Some(a) = anchor_for_ema {
+        let dt_secs = if rt.last_basis_update_ms == 0 {
+            0.0
+        } else {
+            ts_ms.saturating_sub(rt.last_basis_update_ms) as f64 / 1_000.0
+        };
+        rt.basis_ema_bps = update_basis_ema(
+            rt.basis_ema_bps,
+            a.mid,
+            book.mid(),
+            dt_secs,
+            mkt_cfg.basis_ema_window_secs,
+        );
+        rt.last_basis_update_ms = ts_ms;
     }
 
     // 汇总其它标的最新 mid，用于计算双币 $175 总敞口上限
@@ -468,7 +510,7 @@ async fn evaluate_market(
         ask_cooldown_until_ms: rt.ask_cooldown_until_ms,
     };
 
-    let action = compute_quotes(
+    let action = compute_quotes_dual_anchor(
         &spec,
         mkt_cfg,
         &cfg.risk,
@@ -476,6 +518,7 @@ async fn evaluate_market(
         &guard,
         &book,
         bulk_opt.as_ref(),
+        lighter_opt.as_ref(),
         &inv_state,
     );
 
@@ -500,14 +543,21 @@ async fn evaluate_market(
             ask,
             emergency_cancel_bid,
             emergency_cancel_ask,
+            bulk_jump_triggered,
+            lighter_jump_triggered,
             basis_defend_triggered,
             new_bid_cooldown_until_ms,
             new_ask_cooldown_until_ms,
-            note,
+            ..
         } => {
-            if (emergency_cancel_bid || emergency_cancel_ask) && note == "BULK_JUMP_TOXIC_CANCEL" {
+            if bulk_jump_triggered {
                 strategy_counters
                     .bulk_jump_cancels
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if lighter_jump_triggered {
+                strategy_counters
+                    .lighter_jump_cancels
                     .fetch_add(1, Ordering::Relaxed);
             }
             if basis_defend_triggered {

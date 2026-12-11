@@ -3,6 +3,7 @@
 
 pub mod arcus_ws;
 pub mod bulk_ws;
+pub mod lighter_ws;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,4 +29,5 @@ pub enum MarketWake {
     ArcusGuard { market_id: u32, reason: String },
     ArcusTrade { market_id: u32, price: rust_decimal::Decimal, side: String },
     BulkTick { symbol: String },
+    LighterTick { symbol: String },
 }

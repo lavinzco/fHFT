@@ -108,6 +108,8 @@ pub enum QuoteAction {
         ask: Option<DesiredOrder>,
         emergency_cancel_bid: bool,
         emergency_cancel_ask: bool,
+        bulk_jump_triggered: bool,
+        lighter_jump_triggered: bool,
         basis_defend_triggered: bool,
         new_bid_cooldown_until_ms: u64,
         new_ask_cooldown_until_ms: u64,
@@ -274,7 +276,7 @@ fn compute_order_qty(
     Some(qty)
 }
 
-/// 纯函数报价器：输入行情、保护状态与仓位，输出严格满足 ALO 不变量的报价决策
+/// 纯函数报价器（兼容单快锚 BULK 调用）
 pub fn compute_quotes(
     spec: &MarketSpec,
     mkt_cfg: &MarketStrategyConfig,
@@ -283,6 +285,22 @@ pub fn compute_quotes(
     guard: &MarketGuardState,
     book: &ArcusBookTop,
     bulk: Option<&BulkSignal>,
+    state: &InventoryAndSignalState,
+) -> QuoteAction {
+    compute_quotes_dual_anchor(spec, mkt_cfg, risk_cfg, bulk_filter, guard, book, bulk, None, state)
+}
+
+/// 纯函数报价器（双快锚 BULK || Lighter OR 紧急撤单）：输入行情、保护状态与仓位，输出严格满足 ALO 不变量的报价决策
+#[allow(clippy::too_many_arguments)]
+pub fn compute_quotes_dual_anchor(
+    spec: &MarketSpec,
+    mkt_cfg: &MarketStrategyConfig,
+    risk_cfg: &RiskConfig,
+    bulk_filter: &BulkFilterConfig,
+    guard: &MarketGuardState,
+    book: &ArcusBookTop,
+    bulk: Option<&BulkSignal>,
+    lighter: Option<&BulkSignal>,
     state: &InventoryAndSignalState,
 ) -> QuoteAction {
     // 1. 最高优先级：ExpansionZone / TradingBound < 0.5% / 断流 / 停牌硬熔断
@@ -302,6 +320,8 @@ pub fn compute_quotes(
             ask: None,
             emergency_cancel_bid: true,
             emergency_cancel_ask: true,
+            bulk_jump_triggered: false,
+            lighter_jump_triggered: false,
             basis_defend_triggered: false,
             new_bid_cooldown_until_ms: state.bid_cooldown_until_ms,
             new_ask_cooldown_until_ms: state.ask_cooldown_until_ms,
@@ -309,22 +329,37 @@ pub fn compute_quotes(
         };
     }
 
-    // 3. BULK 快信号过滤 + 150ms 跳价防毒流撤单与冷却
+    // 3. BULK || Lighter 双快锚过滤 + 150ms 跳价防毒流 OR 撤单与冷却
     let valid_bulk = bulk.filter(|b| is_bulk_signal_valid(b, bulk_filter));
+    let valid_lighter = lighter.filter(|l| is_bulk_signal_valid(l, bulk_filter));
     let mut new_bid_cd = state.bid_cooldown_until_ms;
     let mut new_ask_cd = state.ask_cooldown_until_ms;
     let mut emergency_cancel_bid = false;
     let mut emergency_cancel_ask = false;
+    let mut bulk_jump_triggered = false;
+    let mut lighter_jump_triggered = false;
 
     if let Some(b) = valid_bulk {
         if b.ret_150ms_bps >= mkt_cfg.bulk_jump_cancel_bps {
-            // BULK 急涨 -> 卖单有逆向选择风险，立刻紧急撤卖并进入冷却
             emergency_cancel_ask = true;
+            bulk_jump_triggered = true;
             new_ask_cd = new_ask_cd.max(state.now_ms.saturating_add(mkt_cfg.bulk_jump_cooldown_ms));
         }
         if b.ret_150ms_bps <= -mkt_cfg.bulk_jump_cancel_bps {
-            // BULK 急跌 -> 买单有逆向选择风险，立刻紧急撤买并进入冷却
             emergency_cancel_bid = true;
+            bulk_jump_triggered = true;
+            new_bid_cd = new_bid_cd.max(state.now_ms.saturating_add(mkt_cfg.bulk_jump_cooldown_ms));
+        }
+    }
+    if let Some(l) = valid_lighter {
+        if l.ret_150ms_bps >= mkt_cfg.bulk_jump_cancel_bps {
+            emergency_cancel_ask = true;
+            lighter_jump_triggered = true;
+            new_ask_cd = new_ask_cd.max(state.now_ms.saturating_add(mkt_cfg.bulk_jump_cooldown_ms));
+        }
+        if l.ret_150ms_bps <= -mkt_cfg.bulk_jump_cancel_bps {
+            emergency_cancel_bid = true;
+            lighter_jump_triggered = true;
             new_bid_cd = new_bid_cd.max(state.now_ms.saturating_add(mkt_cfg.bulk_jump_cooldown_ms));
         }
     }
@@ -418,17 +453,17 @@ pub fn compute_quotes(
         }
     }
 
-    // 8. 60s 基差 EMA 残差防御偏斜（>= basis_defend_bps 时受威胁侧退 1 tick）
+    // 8. 60s 基差 EMA 残差防御偏斜（优先 BULK，BULK 缺席时回退 Lighter；>= basis_defend_bps 时受威胁侧退 1 tick）
     let mut basis_defend_triggered = false;
-    if let (Some(b), Some(ema_bps)) = (valid_bulk, state.basis_ema_bps) {
-        let basis_bps = ((b.mid - mid) / mid) * Decimal::from(10_000);
+    if let (Some(anchor), Some(ema_bps)) = (valid_bulk.or(valid_lighter), state.basis_ema_bps) {
+        let basis_bps = ((anchor.mid - mid) / mid) * Decimal::from(10_000);
         let residual_bps = basis_bps - ema_bps;
         if residual_bps >= mkt_cfg.basis_defend_bps {
-            // BULK 相对偏强，卖侧受威胁
+            // 快锚相对偏强，卖侧受威胁
             ask_px += tick;
             basis_defend_triggered = true;
         } else if residual_bps <= -mkt_cfg.basis_defend_bps {
-            // BULK 相对偏弱，买侧受威胁
+            // 快锚相对偏弱，买侧受威胁
             bid_px -= tick;
             basis_defend_triggered = true;
         }
@@ -517,6 +552,8 @@ pub fn compute_quotes(
         ask: ask_order,
         emergency_cancel_bid,
         emergency_cancel_ask,
+        bulk_jump_triggered,
+        lighter_jump_triggered,
         basis_defend_triggered,
         new_bid_cooldown_until_ms: new_bid_cd,
         new_ask_cooldown_until_ms: new_ask_cd,
@@ -906,6 +943,53 @@ mod tests {
             QuoteAction::Quote { ask, .. } => {
                 let a = ask.unwrap();
                 assert!(a.qty < dec("0.20"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lighter_fast_anchor_triggers_or_cancel_when_bulk_is_silent() {
+        let book = ArcusBookTop {
+            best_bid: dec("45.00"),
+            best_ask: dec("45.01"),
+            best_bid_size: dec("50"),
+            best_ask_size: dec("50"),
+            age_ms: 10,
+        };
+        let lighter_down = BulkSignal {
+            mid: dec("44.99"),
+            spread_bps: dec("2.0"),
+            ret_150ms_bps: dec("-1.50"), // 跌超 1.20bp -> 立刻撤买单
+            age_ms: 3,
+        };
+        let act = compute_quotes_dual_anchor(
+            &crcl_spec(),
+            &crcl_cfg(),
+            &risk_cfg(),
+            &bulk_filter(),
+            &healthy_rth_guard(),
+            &book,
+            None, // BULK 静默/攒包未到
+            Some(&lighter_down),
+            &flat_state(),
+        );
+        match act {
+            QuoteAction::Quote {
+                bid,
+                ask,
+                emergency_cancel_bid,
+                emergency_cancel_ask,
+                bulk_jump_triggered,
+                lighter_jump_triggered,
+                ..
+            } => {
+                assert!(bid.is_none());
+                assert!(ask.is_some());
+                assert!(emergency_cancel_bid);
+                assert!(!emergency_cancel_ask);
+                assert!(!bulk_jump_triggered);
+                assert!(lighter_jump_triggered);
             }
             other => panic!("unexpected action: {other:?}"),
         }

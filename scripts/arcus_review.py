@@ -372,6 +372,7 @@ def compute_report(
     places_per_min = (n_place / duration_mins) if duration_mins > 0 else 0.0
     async_rejects_summary = latest_summary.get("async_rejects")
     bulk_defense_summary = latest_summary.get("bulk_defense")
+    lighter_defense_summary = latest_summary.get("lighter_defense")
     implied_async_rejects = (
         None
         if place_is_capped
@@ -453,6 +454,7 @@ def compute_report(
             "implied_async_rejects": implied_async_rejects,
             "async_rejects": async_rejects_summary,
             "bulk_defense": bulk_defense_summary,
+            "lighter_defense": lighter_defense_summary,
             "total_rpc_errors": total_rpc_errors,
         },
         "log_audit": (
@@ -585,6 +587,12 @@ def render_text_report(r: Dict[str, Any]) -> str:
             f"  BULK 快锚防御 : valid={bd.get('valid_ticks', 0)} / invalid={bd.get('invalid_ticks', 0)} "
             f"({bd.get('valid_pct', 0.0):.1f}%) | jump_cancels={bd.get('jump_cancels', 0)} "
             f"| basis_defends={bd.get('basis_defends', 0)}"
+        )
+    if ex.get("lighter_defense"):
+        ld = ex["lighter_defense"]
+        lines.append(
+            f"  Lighter 快锚  : valid={ld.get('valid_ticks', 0)} / invalid={ld.get('invalid_ticks', 0)} "
+            f"({ld.get('valid_pct', 0.0):.1f}%) | jump_cancels={ld.get('jump_cancels', 0)}"
         )
 
     if r["log_audit"]:
