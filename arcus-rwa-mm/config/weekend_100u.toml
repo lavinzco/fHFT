@@ -1,0 +1,60 @@
+# 100u 首轮极小额闭环验真配置（先单开 CRCL-USD，MSTR-USD 默认注释）
+[runtime]
+log_dir = "logs"
+markets_fallback_poll_secs = 60
+rate_limit_poll_secs = 30
+ws_max_inflight_posts = 40
+ws_rotate_hours = 22
+schedule_cancel_ttl_secs = 60
+schedule_cancel_refresh_secs = 20
+
+[risk]
+total_capital_usdc = "100"
+max_combined_notional_usd = "55"
+hourly_stop_loss_usd = "2.5"
+daily_stop_loss_usd = "5.0"
+trading_bound_min_buffer_pct = "0.005"
+arcus_bbo_max_age_ms = 800
+outside_rth_reduce_only = true
+
+[bulk_filter]
+max_age_ms = 400
+max_spread_bps = "6.0"
+max_abs_ret_150ms_bps = "15.0"
+
+[[markets]]
+symbol = "CRCL-USD"
+market_id = 19
+mode = "one_tick_cancel_guard"
+order_notional_usd = "8"
+max_net_inventory_usd = "25"
+soft_skew_usd = "8"
+one_side_halt_usd = "16"
+min_open_spread_bps = "2.00"
+max_abnormal_spread_bps = "15.0"
+allow_pennying = false
+bulk_jump_cancel_bps = "1.20"
+bulk_jump_cooldown_ms = 600
+basis_ema_window_secs = 60
+basis_defend_bps = "2.5"
+min_requote_ms = 1500
+inventory_aging_secs = 900
+
+# MSTR-USD 默认注释：待 100u CRCL-USD 闭环稳定且盘中点差复核后再启用
+# [[markets]]
+# symbol = "MSTR-USD"
+# market_id = 47
+# mode = "multi_tick_skew"
+# order_notional_usd = "10"
+# max_net_inventory_usd = "30"
+# soft_skew_usd = "10"
+# one_side_halt_usd = "20"
+# min_open_spread_bps = "2.50"
+# max_abnormal_spread_bps = "15.0"
+# allow_pennying = true
+# bulk_jump_cancel_bps = "1.50"
+# bulk_jump_cooldown_ms = 600
+# basis_ema_window_secs = 60
+# basis_defend_bps = "2.0"
+# min_requote_ms = 1200
+# inventory_aging_secs = 900

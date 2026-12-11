@@ -1,6 +1,7 @@
 # Rust build artifacts
 /target/
 /bulk-us500-mm/target/
+/arcus-rwa-mm/target/
 
 # Secrets & local runtime configs (NEVER commit credentials)
 .env
@@ -15,6 +16,8 @@ config.toml
 *.out
 /logs/
 /bulk-us500-mm/logs/
+/arcus-rwa-mm/logs/*
+!/arcus-rwa-mm/logs/.gitkeep
 
 # Native shared libraries
 *.so
