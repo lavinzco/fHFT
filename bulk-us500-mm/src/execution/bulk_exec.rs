@@ -963,6 +963,7 @@ mod tests {
             lighter_slow_retreat_edge_bps: 1.0,
             lighter_slow_cancel_bps: 3.0,
             lighter_one_sided_cooldown_ms: 1000,
+            event_naked_expose_bps: 0.22,
             obi_levels: 5,
             obi_retreat_trigger: 0.60,
             obi_max_retreat_bps: 0.45,

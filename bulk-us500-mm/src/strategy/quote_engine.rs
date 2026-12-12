@@ -80,6 +80,7 @@ pub enum SideAction {
 #[derive(Debug, Clone, Copy)]
 pub struct QuoteDefense {
     pub is_open_hour: bool,
+    pub is_close_hour: bool,
     pub pause_bid: bool,
     pub pause_ask: bool,
     /// 当前买/卖侧是否已有真实在场活单（用于点差退出迟滞，避免 0.39<->0.41 bps 临界闪烁撤挂）
@@ -99,6 +100,7 @@ impl Default for QuoteDefense {
     fn default() -> Self {
         Self {
             is_open_hour: false,
+            is_close_hour: false,
             pause_bid: false,
             pause_ask: false,
             has_resting_bid: false,
@@ -107,9 +109,9 @@ impl Default for QuoteDefense {
             lighter_extra_ask_edge_bps: 0.0,
             local_extra_bid_edge_bps: 0.0,
             local_extra_ask_edge_bps: 0.0,
-            basis_deadband_bps: 0.6,
-            basis_retreat_trigger_bps: 1.5,
-            basis_retreat_bps: 0.8,
+            basis_deadband_bps: 0.30,
+            basis_retreat_trigger_bps: 0.60,
+            basis_retreat_bps: 0.80,
         }
     }
 }
@@ -182,6 +184,9 @@ pub fn compute_quotes_with_defense(
     let inv_ratio = (net_notional / i_cfg.hard_cap_usd).clamp(-1.5, 1.5);
     let force_flatten = mode == QuoteMode::ForceReduceOnly;
     let open_hour_active = defense.is_open_hour && q_cfg.open_hour_defense_enabled;
+    let session_reduce_only = !force_flatten
+        && q_cfg.open_close_reduce_only
+        && (defense.is_open_hour || defense.is_close_hour);
     let eff_min_spread_bps = if open_hour_active {
         q_cfg.min_spread_bps.max(q_cfg.open_hour_min_spread_bps)
     } else {
@@ -250,6 +255,23 @@ pub fn compute_quotes_with_defense(
             allow_ask = false;
             allow_bid = true;
             bid_reduce_only = true;
+        }
+
+        // Phase 2: 美东开盘首小时（09:30-10:30 ET）与尾盘（15:00-16:00 ET）切换为只减不加，
+        // 精准切除占 81% 亏损的 2 小时毒流，同时保留完整减仓（含 1-Tick 插队）通道。
+        if session_reduce_only {
+            if net_notional >= rules.min_notional {
+                allow_bid = false;
+                allow_ask = true;
+                ask_reduce_only = true;
+            } else if net_notional <= -rules.min_notional {
+                allow_ask = false;
+                allow_bid = true;
+                bid_reduce_only = true;
+            } else {
+                allow_bid = false;
+                allow_ask = false;
+            }
         }
 
         // Lighter 快/慢窗或本地微结构极端毒性：只停毒侧（加仓侧），不阻断强制减仓。
@@ -334,7 +356,7 @@ pub fn compute_quotes_with_defense(
     } else {
         0.0
     };
-    let (basis_bid_retreat, basis_ask_retreat) = if force_flatten {
+    let (raw_basis_bid_retreat, raw_basis_ask_retreat) = if force_flatten {
         (0.0, 0.0)
     } else {
         residual_retreat_edges(
@@ -344,12 +366,23 @@ pub fn compute_quotes_with_defense(
             defense.basis_retreat_bps,
         )
     };
-    let lighter_bid = if force_flatten {
+    // Phase 2：Lighter 基差残差退避与慢窗退边同样仅作用于非减仓侧（Exit 已验证为正 Markout，绝不拖慢出清！）
+    let basis_bid_retreat = if net_notional <= -dust_cutoff_usd {
+        0.0
+    } else {
+        raw_basis_bid_retreat
+    };
+    let basis_ask_retreat = if net_notional >= dust_cutoff_usd {
+        0.0
+    } else {
+        raw_basis_ask_retreat
+    };
+    let lighter_bid = if force_flatten || net_notional <= -dust_cutoff_usd {
         0.0
     } else {
         defense.lighter_extra_bid_edge_bps.max(0.0)
     };
-    let lighter_ask = if force_flatten {
+    let lighter_ask = if force_flatten || net_notional >= dust_cutoff_usd {
         0.0
     } else {
         defense.lighter_extra_ask_edge_bps.max(0.0)
@@ -632,6 +665,8 @@ pub fn compute_quotes_with_defense(
         } else {
             "hard_cap_force_reduce_only"
         }
+    } else if session_reduce_only {
+        "open_close_reduce_only"
     } else if !spread_ok {
         "spread_gate_reduce_only"
     } else if inv_ratio.abs() >= i_cfg.soft_cap_ratio {
@@ -730,6 +765,7 @@ mod tests {
                 open_hour_defense_enabled: true,
                 open_hour_min_spread_bps: 0.80,
                 open_hour_extra_edge_bps: 0.20,
+                open_close_reduce_only: false,
                 spread_exit_ratio: 0.55,
                 same_px_keep_min_size_ratio: 0.40,
                 enable_dust_netting: true,
@@ -1582,5 +1618,75 @@ mod tests {
             (l1_px(&d_evac.bid_action) - 7233.323).abs() < 1e-9,
             "naked stranded bid (0.097 bps < 0.15 bps hyst) must immediately retreat back to external BBO"
         );
+    }
+
+    #[test]
+    fn open_and_close_hour_reduce_only_blocks_entries_while_preserving_exits() {
+        let (mut q_cfg, i_cfg, rules) = test_cfgs();
+        q_cfg.open_close_reduce_only = true;
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 5.0,
+            ask_px: 7350.80,
+            ask_sz: 5.0,
+            mid_px: 7350.40,
+            spread_bps: 1.09,
+        };
+
+        // 1. 空仓进入美股开盘首小时或尾盘 -> 双边暂停不开新仓
+        for defense in [
+            QuoteDefense {
+                is_open_hour: true,
+                ..QuoteDefense::default()
+            },
+            QuoteDefense {
+                is_close_hour: true,
+                ..QuoteDefense::default()
+            },
+        ] {
+            let (dec_flat, _) = compute_quotes_with_defense(
+                &tob,
+                &RefBasisState::default(),
+                &InventoryState::default(),
+                &rules,
+                &HysteresisState::default(),
+                &q_cfg,
+                &i_cfg,
+                QuoteMode::Normal,
+                &defense,
+                0,
+            );
+            assert_eq!(dec_flat.reason, "open_close_reduce_only");
+            assert!(matches!(dec_flat.bid_action, SideAction::CancelSide));
+            assert!(matches!(dec_flat.ask_action, SideAction::CancelSide));
+
+            // 2. 持有多头整仓（$140）进入高毒时段 -> 禁止买单加仓，但卖单减仓正常放行且保留 1-Tick 抢队首！
+            let long_inv = InventoryState {
+                net_size: 140.0 / tob.mid_px,
+                avg_entry_px: tob.mid_px,
+                ..Default::default()
+            };
+            let (dec_long, _) = compute_quotes_with_defense(
+                &tob,
+                &RefBasisState::default(),
+                &long_inv,
+                &rules,
+                &HysteresisState::default(),
+                &q_cfg,
+                &i_cfg,
+                QuoteMode::Normal,
+                &defense,
+                0,
+            );
+            assert_eq!(dec_long.reason, "open_close_reduce_only");
+            assert!(matches!(dec_long.bid_action, SideAction::CancelSide));
+            match &dec_long.ask_action {
+                SideAction::Replace(qs) => {
+                    assert!(qs[0].reduce_only);
+                    assert!((qs[0].price - (tob.ask_px - rules.tick_size)).abs() < 1e-9);
+                }
+                other => panic!("expected reduce-only Replace on ask, got {:?}", other),
+            }
+        }
     }
 }

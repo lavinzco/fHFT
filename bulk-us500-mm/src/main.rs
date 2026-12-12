@@ -10,7 +10,10 @@ mod telemetry;
 use anyhow::Result;
 use chrono::Utc;
 use clap::Parser;
-use config::{is_us_market_open_hour_utc, AppConfig, Credentials, InventoryConfig, RefFeedSource, RiskConfig};
+use config::{
+    is_us_market_close_hour_utc, is_us_market_open_hour_utc, AppConfig, Credentials,
+    InventoryConfig, RefFeedSource, RiskConfig,
+};
 use execution::{
     bulk_exec::{redact_pubkey_in_text, summarize_response_redacted, BulkExecutor, LiveOrder},
     signer::BulkSigner,
@@ -244,6 +247,7 @@ struct QuotePresenceStats {
     one_sided_ticks: u64,
     zero_order_ticks: u64,
     spread_gated_ticks: u64,
+    session_gated_ticks: u64,
     toxicity_paused_ticks: u64,
     cooldown_ticks: u64,
     unsynced_ticks: u64,
@@ -277,6 +281,7 @@ impl QuotePresenceStats {
             one_sided_ticks = self.one_sided_ticks,
             zero_order_ticks = self.zero_order_ticks,
             spread_gated_ticks = self.spread_gated_ticks,
+            session_gated_ticks = self.session_gated_ticks,
             toxicity_paused_ticks = self.toxicity_paused_ticks,
             cooldown_ticks = self.cooldown_ticks,
             unsynced_ticks = self.unsynced_ticks,
@@ -342,7 +347,13 @@ fn evaluate_event_driven_defense(
     }
 
     const EVENT_CANCEL_COOLDOWN: Duration = Duration::from_millis(300);
-    const NAKED_EXPOSE_TRIGGER_BPS: f64 = 0.08;
+    let naked_expose_trigger_bps = if r_cfg.event_naked_expose_bps.is_finite()
+        && r_cfg.event_naked_expose_bps > 0.0
+    {
+        r_cfg.event_naked_expose_bps
+    } else {
+        0.22
+    };
     let bid_cd_ok = last_bid_cancel
         .map(|t| now.saturating_duration_since(t) >= EVENT_CANCEL_COOLDOWN)
         .unwrap_or(true);
@@ -377,7 +388,7 @@ fn evaluate_event_driven_defense(
                             .map(|m| m.was_1tick_improved)
                             .unwrap_or(false)
                         && lead_px <= safe_tick * 1.5;
-                    if lead_bps > NAKED_EXPOSE_TRIGGER_BPS && !is_intentional_1tick_reduce {
+                    if lead_bps > naked_expose_trigger_bps && !is_intentional_1tick_reduce {
                         cancel_bid = Some("event_naked_bid_exposed");
                     }
                 } else if !o.is_buy && ask_cd_ok && cancel_ask.is_none() {
@@ -389,7 +400,7 @@ fn evaluate_event_driven_defense(
                             .map(|m| m.was_1tick_improved)
                             .unwrap_or(false)
                         && lead_px <= safe_tick * 1.5;
-                    if lead_bps > NAKED_EXPOSE_TRIGGER_BPS && !is_intentional_1tick_reduce {
+                    if lead_bps > naked_expose_trigger_bps && !is_intentional_1tick_reduce {
                         cancel_ask = Some("event_naked_ask_exposed");
                     }
                 }
@@ -847,6 +858,7 @@ async fn main() -> Result<()> {
     let mut latest_equity = init_acct.margin.total_margin;
     let mut last_authoritative_rest_ns: u64 = 0;
     let mut ws_disconnected_at: Option<Instant> = None;
+    let mut need_pre_connect_clean = true;
 
     // 断线自动重连 + 对账主循环
     loop {
@@ -860,21 +872,28 @@ async fn main() -> Result<()> {
         last_event_ask_cancel = None;
         guard.set_account_reconciled(false);
 
-        let _ = exec.cancel_all_rest("pre_connect_clean").await;
-        let rest_sync_start_ns = now_unix_ns();
-        if let Ok((acct, _)) = exec.fetch_full_account().await {
-            exec.reconcile_open_orders(&acct);
-            latest_equity = acct.margin.total_margin;
-            sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "pre_connect_rest");
-            ledger.record_account_snapshot(
-                "pre_connect_rest",
-                &cfg.exchange.symbol,
-                &acct.margin,
-                inv.net_size,
-                inv.avg_entry_px,
-                acct.open_orders.len(),
-            );
-            last_authoritative_rest_ns = rest_sync_start_ns;
+        if need_pre_connect_clean
+            || !exec.live_orders.is_empty()
+            || exec.observed_exchange_open_orders() > 0
+        {
+            if exec.cancel_all_rest("pre_connect_clean").await.is_ok() {
+                need_pre_connect_clean = false;
+            }
+            let rest_sync_start_ns = now_unix_ns();
+            if let Ok((acct, _)) = exec.fetch_full_account().await {
+                exec.reconcile_open_orders(&acct);
+                latest_equity = acct.margin.total_margin;
+                sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "pre_connect_rest");
+                ledger.record_account_snapshot(
+                    "pre_connect_rest",
+                    &cfg.exchange.symbol,
+                    &acct.margin,
+                    inv.net_size,
+                    inv.avg_entry_px,
+                    acct.open_orders.len(),
+                );
+                last_authoritative_rest_ns = rest_sync_start_ns;
+            }
         }
 
         let ws_conn = match connect_async(&cfg.exchange.ws_url).await {
@@ -918,6 +937,7 @@ async fn main() -> Result<()> {
                 "BULK production WS reconnected and subscribed after disconnect"
             );
         }
+        need_pre_connect_clean = true;
 
         let mut quote_tick = tokio::time::interval(Duration::from_millis(250));
         let mut ping_tick = tokio::time::interval(Duration::from_secs(15));
@@ -1413,8 +1433,10 @@ async fn main() -> Result<()> {
                     let has_resting_bid = exec.live_orders.values().any(|o| o.is_buy);
                     let has_resting_ask = exec.live_orders.values().any(|o| !o.is_buy);
 
+                    let now_utc = Utc::now();
                     let defense = QuoteDefense {
-                        is_open_hour: is_us_market_open_hour_utc(Utc::now()),
+                        is_open_hour: is_us_market_open_hour_utc(now_utc),
+                        is_close_hour: is_us_market_close_hour_utc(now_utc),
                         pause_bid: momentum_state.pause_bid || local_micro.pause_bid,
                         pause_ask: momentum_state.pause_ask || local_micro.pause_ask,
                         has_resting_bid,
@@ -1465,6 +1487,8 @@ async fn main() -> Result<()> {
 
                     if decision.reason == "spread_gate_reduce_only" {
                         presence_stats.spread_gated_ticks += 1;
+                    } else if decision.reason == "open_close_reduce_only" {
+                        presence_stats.session_gated_ticks += 1;
                     } else if decision.reason == "lighter_momentum_one_sided" {
                         presence_stats.toxicity_paused_ticks += 1;
                     }
@@ -2603,6 +2627,7 @@ mod tests {
             lighter_slow_retreat_edge_bps: 1.0,
             lighter_slow_cancel_bps: 3.0,
             lighter_one_sided_cooldown_ms: 1000,
+            event_naked_expose_bps: 0.22,
             obi_levels: 5,
             obi_retreat_trigger: 0.60,
             obi_max_retreat_bps: 0.45,
@@ -3259,7 +3284,8 @@ mod tests {
         let mut tf = TradeFlowTracker::new(Duration::from_secs(2), Duration::from_secs(60));
         let mut inv = InventoryState::default();
 
-        // 挂一笔买单在 7350.00（与外部 BBO 齐平），然后外部买一突然下撤到 7349.85（裸露 ~0.20 bps > 0.08 bps）
+        // 挂一笔买单在 7350.00（与外部 BBO 齐平）：
+        // 1) 外部买一小幅微抖下撤至 7349.93（仅 0.095 bps < 0.22 bps）-> 必须静默忽略，防止微抖噪声刷撤单！
         exec.live_orders.insert(
             "bid_1".into(),
             LiveOrder {
@@ -3273,11 +3299,39 @@ mod tests {
         book.apply_snapshot(
             &BookPayload {
                 symbol: Some("US500-USD".into()),
+                timestamp: 1500,
+                levels: [
+                    vec![
+                        RawBookLevel::Arr(7350.0, 0.02),
+                        RawBookLevel::Arr(7349.93, 5.0),
+                    ],
+                    vec![RawBookLevel::Arr(7350.5, 5.0)],
+                ],
+            },
+            t0 + Duration::from_millis(20),
+        );
+        let d_jitter = evaluate_event_driven_defense(
+            t0 + Duration::from_millis(20),
+            &book,
+            &exec,
+            &mut tf,
+            &inv,
+            &cfg.risk,
+            0.001,
+            None,
+            None,
+        );
+        assert_eq!(d_jitter, EventDefenseDecision::None);
+
+        // 2) 外部买一真实下撤到 7349.80（裸露 ~0.272 bps > 0.22 bps）-> 立即触发单侧快撤
+        book.apply_snapshot(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
                 timestamp: 2000,
                 levels: [
                     vec![
                         RawBookLevel::Arr(7350.0, 0.02), // 仅剩我们自己的买单
-                        RawBookLevel::Arr(7349.85, 5.0), // 外部真实买一已撤退
+                        RawBookLevel::Arr(7349.80, 5.0), // 外部真实买一已撤退
                     ],
                     vec![RawBookLevel::Arr(7350.5, 5.0)],
                 ],

@@ -33,10 +33,11 @@ allow_alo_slide = false
 allow_improve_bbo_in_normal = false
 # 慢基差公允价偏移权重（0.0 = 纯作熔断不偏移，初期建议 0.0~0.25）
 ref_basis_skew_weight = 0.0
-# 美东开盘首小时（09:30-10:30 ET，自动 EST/EDT）防毒：维持 0.35 bps 防毒点差门槛，保持 0.0 extra_edge 贴 L1 抢队首
+# 美东开盘首小时（09:30-10:30 ET）与尾盘（15:00-16:00 ET，自动 EST/EDT）：Phase 2 默认只减不加，切除 81% 毒流亏损
 open_hour_defense_enabled = true
 open_hour_min_spread_bps = 0.35
 open_hour_extra_edge_bps = 0.0
+open_close_reduce_only = true
 # 点差门控退出迟滞比例（已在场活单仅在点差跌破 min_spread * 0.50 = 0.06 bps 时撤出，死守 $120k+ L1 队首排位）
 spread_exit_ratio = 0.50
 # 同 Tick 队列优先级保护：目标价不变且在场剩余量 >= 40% 时绝不撤重挂排到队尾
@@ -87,19 +88,21 @@ vol_jump_cooldown_secs = 15
 # 外部慢参考 EMA 基差（秒）。残差 = raw - ema，raw = (ref_mid - bulk_mid) / bulk_mid * 1e4
 ref_basis_ema_secs = 120.0
 ref_basis_warmup_secs = 60
-ref_basis_deadband_bps = 0.6
-ref_basis_retreat_trigger_bps = 1.5
-ref_basis_retreat_bps = 0.8
+ref_basis_deadband_bps = 0.30
+ref_basis_retreat_trigger_bps = 0.60
+ref_basis_retreat_bps = 0.80
 # 残差绝对值超过此阈值进入 CancelAllCooldown（参考源不健康时不熔断）
 ref_basis_dev_halt_bps = 5.0
-# Lighter 双窗口单侧门控：快窗撤毒侧，慢窗先退边再撤
+# Lighter 双窗口单侧门控（Phase 2 收紧：0.80 bps 快撤 / 0.60 bps 慢退 / 1.20 bps 慢撤，精准拦截 66% 毒流亏损）
 lighter_fast_window_ms = 200
-lighter_fast_cancel_bps = 2.0
+lighter_fast_cancel_bps = 0.80
 lighter_slow_window_ms = 1000
-lighter_slow_retreat_bps = 2.0
-lighter_slow_retreat_edge_bps = 1.0
-lighter_slow_cancel_bps = 3.0
+lighter_slow_retreat_bps = 0.60
+lighter_slow_retreat_edge_bps = 0.80
+lighter_slow_cancel_bps = 1.20
 lighter_one_sided_cooldown_ms = 1000
+# 0ms 事件驱动挂单裸露快撤门槛（bps；0.22 bps 过滤盘口微抖、恢复 92%+ 双边在场率）
+event_naked_expose_bps = 0.22
 # BULK 原生前 5 档盘口深度失衡（OBI）与 1s 渐进波动率加宽（放宽至 0.75 避免轻度失衡频繁踢出 L1 顶档）
 obi_levels = 5
 obi_retreat_trigger = 0.75
