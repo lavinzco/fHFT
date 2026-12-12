@@ -305,6 +305,8 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
         tokio::time::interval(Duration::from_secs(runtime_cfg.reconcile_interval_secs.max(5)));
     let mut summary_interval =
         tokio::time::interval(Duration::from_secs(runtime_cfg.summary_interval_secs.max(10)));
+    // 跳过第 0 秒立即触发的空摘要（避免首条 equity_usd=null 干扰复盘）
+    summary_interval.tick().await;
     let mut markout_interval = tokio::time::interval(Duration::from_millis(500));
 
     let mut stop_loss = StopLossGuard::new(now_ms());

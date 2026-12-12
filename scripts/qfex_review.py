@@ -124,14 +124,18 @@ def render_report(events: Dict[str, List[Dict[str, Any]]], log_stats: Optional[D
         dur_h = (max(all_ts) - min(all_ts)) / 3_600_000.0
         lines.append(f"时间窗口: {fmt_ts(min(all_ts))} -> {fmt_ts(max(all_ts))} ({dur_h:.2f} h)")
 
-    # 1. 账户权益与总览
+    # 1. 账户权益与总览（跳过 equity_usd 为空的启动初始化帧，避免误算 +100 USD 假收益）
     if summaries:
-        first_s = summaries[0]
+        valid_eq_summaries = [s for s in summaries if s.get("equity_usd") is not None]
         last_s = summaries[-1]
-        eq0 = to_float(first_s.get("equity_usd"))
-        eq1 = to_float(last_s.get("equity_usd"))
+        if valid_eq_summaries:
+            eq0 = to_float(valid_eq_summaries[0].get("equity_usd"))
+            eq1 = to_float(valid_eq_summaries[-1].get("equity_usd"))
+            eq_line = f"权益变化: ${eq0:.4f} -> ${eq1:.4f} (Delta: {eq1 - eq0:+.4f} USD)"
+        else:
+            eq_line = "权益变化: N/A"
         lines.append(
-            f"权益变化: ${eq0:.4f} -> ${eq1:.4f} (Delta: {eq1 - eq0:+.4f} USD) | "
+            f"{eq_line} | "
             f"Realised={to_float(last_s.get('realised_pnl_usd')):+.4f} | "
             f"Unrealised={to_float(last_s.get('unrealised_pnl_usd')):+.4f} | "
             f"Funding={to_float(last_s.get('net_funding_usd')):+.4f}"

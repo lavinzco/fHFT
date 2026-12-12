@@ -43,7 +43,8 @@ basis_ema_window_secs = 60
 basis_defend_bps = "2.50"
 min_requote_ms = 500
 inventory_aging_secs = 600
-allow_pennying = false
+# MSTR-USD RTH 1档深度 ~$1,998、点差 P50 3.30 bps；仅当 spread_ticks >= 3 时内缩 1 tick 抢队头
+allow_pennying = true
 
 [[live_markets]]
 symbol = "NBIS-USD"
