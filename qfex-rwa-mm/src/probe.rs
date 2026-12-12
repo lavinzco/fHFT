@@ -309,7 +309,13 @@ async fn connect_and_auth_trade_ws(
                     "received initial order_response"
                 );
             }
-            TradeWsEvent::Other => {
+            TradeWsEvent::Authenticated(ok) => {
+                info!(authenticated = ok, "received Trade WS auth result");
+            }
+            TradeWsEvent::ParseWarning(w) => {
+                warn!(detail = %w, "Trade WS init parse warning");
+            }
+            TradeWsEvent::UserOrdersSnapshot(_) | TradeWsEvent::Other => {
                 info!(msg = %sanitize_for_schema_log(&msg), "received Trade WS init message");
             }
         }

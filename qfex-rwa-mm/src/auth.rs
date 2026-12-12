@@ -64,9 +64,31 @@ pub fn build_auth_message(
 }
 
 /// 构造带 `api_key` 查询参数的 QFEX Trade WS 连接 URL。
+/// 注意：若无路径部分必须补齐 `/`，避免 tungstenite 发出 `GET ?api_key=... HTTP/1.1` 触发 CloudFront 400。
 pub fn build_trade_ws_url(base_url: &str, api_key: &str) -> String {
-    let sep = if base_url.contains('?') { '&' } else { '?' };
-    format!("{base_url}{sep}api_key={api_key}")
+    let normalized = if let Some(scheme_pos) = base_url.find("://") {
+        let after_scheme = &base_url[scheme_pos + 3..];
+        let query_pos = after_scheme.find('?');
+        let path_part = match query_pos {
+            Some(q) => &after_scheme[..q],
+            None => after_scheme,
+        };
+        if !path_part.contains('/') {
+            match query_pos {
+                Some(q) => {
+                    let split = scheme_pos + 3 + q;
+                    format!("{}/{}", &base_url[..split], &base_url[split..])
+                }
+                None => format!("{base_url}/"),
+            }
+        } else {
+            base_url.to_string()
+        }
+    } else {
+        base_url.to_string()
+    };
+    let sep = if normalized.contains('?') { '&' } else { '?' };
+    format!("{normalized}{sep}api_key={api_key}")
 }
 
 #[cfg(test)]
@@ -110,11 +132,19 @@ mod tests {
     fn trade_ws_url_appends_api_key() {
         assert_eq!(
             build_trade_ws_url("wss://trade.qfex.com", "pub123"),
-            "wss://trade.qfex.com?api_key=pub123"
+            "wss://trade.qfex.com/?api_key=pub123"
+        );
+        assert_eq!(
+            build_trade_ws_url("wss://trade.qfex.com/", "pub123"),
+            "wss://trade.qfex.com/?api_key=pub123"
         );
         assert_eq!(
             build_trade_ws_url("wss://trade.qfex.com?foo=1", "pub123"),
-            "wss://trade.qfex.com?foo=1&api_key=pub123"
+            "wss://trade.qfex.com/?foo=1&api_key=pub123"
+        );
+        assert_eq!(
+            build_trade_ws_url("wss://trade.qfex.com/?foo=1", "pub123"),
+            "wss://trade.qfex.com/?foo=1&api_key=pub123"
         );
     }
 
