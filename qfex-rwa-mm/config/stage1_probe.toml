@@ -1,0 +1,32 @@
+# Stage 1 QFEX 协议校验与真实撮合 RTT 探针配置（零策略逻辑）
+
+[probe]
+# 原始 JSON Schema 落盘路径（已加入 .gitignore，绝不记录密钥/签名）
+schema_log_path = "logs/qfex_stage1_schema.jsonl"
+# 远价 Post-Only (ALO) 买单偏移比例（0.94 = 买一价下方 6%，远离盘口防止成交）
+far_bid_ratio = "0.94"
+# 单笔探针目标名义金额（USD），若低于 min_notional / min_quantity 自动按规则向上对齐
+target_notional_usd = "15"
+# 每轮探针间隔（ms），远低于 12,000 weight / 60s 限频
+round_interval_ms = 350
+# 单步 WS 回包超时（ms）
+ws_timeout_ms = 5000
+# 鉴权后是否启用 Cancel-on-Disconnect 死人开关
+enable_cancel_on_disconnect = true
+
+# Stage 1 --dry-run 重点校验的目标标的（按主攻优先级排序）
+[[markets]]
+symbol = "MSTR-USD"
+lighter_market_id = 122
+
+[[markets]]
+symbol = "NBIS-USD"
+lighter_market_id = 189
+
+[[markets]]
+symbol = "CRCL-USD"
+lighter_market_id = 121
+
+[[markets]]
+symbol = "INTC-USD"
+lighter_market_id = 137

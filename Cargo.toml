@@ -4,11 +4,12 @@ members = [
     "crates/core-signals",
     "crates/bulk-mm",
 ]
-# 主线 A (bulk-us500-mm) 与主线 B (arcus-rwa-mm) 各自保持独立 Cargo.lock，
+# 主线 A (bulk-us500-mm)、主线 B (arcus-rwa-mm) 与主线 C (qfex-rwa-mm) 各自保持独立 Cargo.lock，
 # 防止与 crates/* 发生 semver 锁冲突，确保独立可构建部署。
 exclude = [
     "bulk-us500-mm",
     "arcus-rwa-mm",
+    "qfex-rwa-mm",
 ]
 resolver = "2"
 

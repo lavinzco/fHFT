@@ -1,0 +1,9 @@
+/target/
+.env
+.env.*
+!.env.example
+logs/*
+!logs/.gitkeep
+*.jsonl
+*.log
+*.out
