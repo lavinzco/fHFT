@@ -131,12 +131,26 @@ pub fn update_basis_ema(
     Some(prev + alpha * (basis_bps - prev))
 }
 
-pub fn is_lighter_signal_valid(sig: &FastAnchorSignal, filter: &LighterFilterConfig) -> bool {
-    sig.mid > Decimal::ZERO
-        && sig.age_ms <= filter.max_age_ms
-        && sig.spread_bps >= Decimal::ZERO
-        && sig.spread_bps <= filter.max_spread_bps
-        && sig.ret_150ms_bps.abs() <= filter.max_abs_ret_150ms_bps
+/// 校验 Lighter 快锚健康度并给出细化原因：
+/// 1. 链路断流或未初始化由 ws_age_ms <= max_ws_age_ms 判定（单标的盘口安静不误判为离线）
+/// 2. 自身点差过宽或 150ms 极端跳变单独归因
+pub fn check_lighter_signal(
+    sig: Option<&FastAnchorSignal>,
+    filter: &LighterFilterConfig,
+) -> Result<(), &'static str> {
+    let Some(s) = sig else {
+        return Err("LIGHTER_WS_OFFLINE");
+    };
+    if s.mid <= Decimal::ZERO || s.ws_age_ms > filter.max_ws_age_ms {
+        return Err("LIGHTER_WS_OFFLINE");
+    }
+    if s.spread_bps < Decimal::ZERO || s.spread_bps > filter.max_spread_bps {
+        return Err("LIGHTER_SPREAD_ABNORMAL");
+    }
+    if s.ret_150ms_bps.abs() > filter.max_abs_ret_150ms_bps {
+        return Err("LIGHTER_RET_EXTREME");
+    }
+    Ok(())
 }
 
 fn floor_to_tick(px: Decimal, tick: Decimal) -> Decimal {
@@ -252,11 +266,12 @@ pub fn evaluate_quote(
         };
     }
 
-    let lighter_valid = lighter.map(|s| is_lighter_signal_valid(s, filter)).unwrap_or(false);
-    if risk.require_lighter_online && !lighter_valid {
-        return QuoteAction::CancelAllHalt {
-            reason: "LIGHTER_ANCHOR_OFFLINE",
-        };
+    let lighter_check = check_lighter_signal(lighter, filter);
+    let lighter_valid = lighter_check.is_ok();
+    if let Err(reason) = lighter_check {
+        if risk.require_lighter_online {
+            return QuoteAction::CancelAllHalt { reason };
+        }
     }
 
     let mid = book.mid();
@@ -491,6 +506,7 @@ mod tests {
     fn mock_filter() -> LighterFilterConfig {
         LighterFilterConfig {
             max_age_ms: 500,
+            max_ws_age_ms: 5000,
             max_spread_bps: Decimal::from(8),
             max_abs_ret_150ms_bps: Decimal::from(25),
         }
@@ -581,6 +597,7 @@ mod tests {
             spread_bps: Decimal::from(2),
             ret_150ms_bps: Decimal::from_str("-2.5").unwrap(),
             age_ms: 5,
+            ws_age_ms: 5,
         };
         let st = MarketRuntimeState {
             position_qty: Decimal::ZERO,
@@ -605,6 +622,57 @@ mod tests {
                 assert!(ask.is_some());
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quiet_lighter_book_with_live_ws_does_not_halt() {
+        let spec = mock_spec();
+        let mcfg = mock_mcfg();
+        let mut risk = mock_risk();
+        risk.require_lighter_online = true;
+        let filter = mock_filter();
+        let book = QfexBookTop {
+            best_bid: Decimal::from_str("62.15").unwrap(),
+            best_bid_qty: Decimal::from(10),
+            best_ask: Decimal::from_str("62.18").unwrap(),
+            best_ask_qty: Decimal::from(10),
+            recv_ms: 10_000,
+        };
+        // 单标的安静 1200ms (>500ms)，但 WS 刚收到心跳 (ws_age_ms=100ms <= 5000ms) -> 正常报价不熔断
+        let quiet_live = FastAnchorSignal {
+            mid: Decimal::from_str("62.165").unwrap(),
+            spread_bps: Decimal::from(2),
+            ret_150ms_bps: Decimal::ZERO,
+            age_ms: 1200,
+            ws_age_ms: 100,
+        };
+        let st = MarketRuntimeState {
+            position_qty: Decimal::ZERO,
+            holding_secs: 0,
+            other_markets_abs_notional_usd: Decimal::ZERO,
+            basis_ema_bps: None,
+            now_ms: 10_100,
+            bid_cooldown_until_ms: 0,
+            ask_cooldown_until_ms: 0,
+        };
+        match evaluate_quote(&spec, &mcfg, &risk, &filter, &book, Some(&quiet_live), &st, true) {
+            QuoteAction::Quote { bid, ask, lighter_valid, .. } => {
+                assert!(lighter_valid);
+                assert!(bid.is_some());
+                assert!(ask.is_some());
+            }
+            other => panic!("expected Quote, got {other:?}"),
+        }
+
+        // WS 真断流 (ws_age_ms=6000 > 5000) -> 精准报 LIGHTER_WS_OFFLINE
+        let ws_dead = FastAnchorSignal {
+            ws_age_ms: 6000,
+            ..quiet_live
+        };
+        match evaluate_quote(&spec, &mcfg, &risk, &filter, &book, Some(&ws_dead), &st, true) {
+            QuoteAction::CancelAllHalt { reason } => assert_eq!(reason, "LIGHTER_WS_OFFLINE"),
+            other => panic!("expected CancelAllHalt, got {other:?}"),
         }
     }
 }

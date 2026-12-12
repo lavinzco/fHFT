@@ -124,16 +124,18 @@ pub fn compute_rtt_percentiles(samples: &VecDeque<f64>) -> Option<RttPercentiles
 pub struct StrategyTelemetryCounters {
     pub lighter_valid_ticks: AtomicU64,
     pub lighter_invalid_ticks: AtomicU64,
+    pub lighter_offline_halts: AtomicU64,
     pub lighter_jump_cancels: AtomicU64,
     pub basis_defends: AtomicU64,
     pub reduce_only_resyncs: AtomicU64,
 }
 
 impl StrategyTelemetryCounters {
-    pub fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
+    pub fn snapshot(&self) -> (u64, u64, u64, u64, u64, u64) {
         (
             self.lighter_valid_ticks.load(Ordering::Relaxed),
             self.lighter_invalid_ticks.load(Ordering::Relaxed),
+            self.lighter_offline_halts.load(Ordering::Relaxed),
             self.lighter_jump_cancels.load(Ordering::Relaxed),
             self.basis_defends.load(Ordering::Relaxed),
             self.reduce_only_resyncs.load(Ordering::Relaxed),
@@ -299,7 +301,7 @@ impl DualLedger {
             }
         }
 
-        let (l_valid, l_invalid, l_jumps, b_defends, ro_resyncs) = counters.snapshot();
+        let (l_valid, l_invalid, l_halts, l_jumps, b_defends, ro_resyncs) = counters.snapshot();
         json!({
             "event": "ledger_summary",
             "ts_ms": now_ms,
@@ -320,6 +322,7 @@ impl DualLedger {
             "reject_other": self.reject_other,
             "lighter_valid_ticks": l_valid,
             "lighter_invalid_ticks": l_invalid,
+            "lighter_offline_halts": l_halts,
             "lighter_jump_cancels": l_jumps,
             "basis_defends": b_defends,
             "reduce_only_resyncs": ro_resyncs,

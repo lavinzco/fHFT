@@ -140,7 +140,8 @@ def render_report(events: Dict[str, List[Dict[str, Any]]], log_stats: Optional[D
         li = int(last_s.get("lighter_invalid_ticks") or 0)
         l_pct = (100.0 * lv / (lv + li)) if (lv + li) > 0 else 0.0
         lines.append(
-            f"快锚防御: Lighter在线率={l_pct:.2f}% ({lv}/{lv+li}) | "
+            f"快锚防御: Lighter有效率={l_pct:.2f}% ({lv}/{lv+li}) | "
+            f"离线/异常Halt={last_s.get('lighter_offline_halts', 0)} | "
             f"Jump撤单={last_s.get('lighter_jump_cancels', 0)} | "
             f"Basis防御={last_s.get('basis_defends', 0)} | "
             f"REDUCE_ONLY自愈={last_s.get('reduce_only_resyncs', 0)}"

@@ -164,10 +164,19 @@ pub struct RiskConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct LighterFilterConfig {
+    /// 单标的盘口安静上限（兼容旧配置，默认用于日志观测；真正断流由 max_ws_age_ms 判定）
     pub max_age_ms: u64,
+    /// 整条 Lighter WS 连接无任何消息/心跳的断流阈值（ms，默认 5000ms）
+    #[serde(default = "default_lighter_max_ws_age_ms")]
+    pub max_ws_age_ms: u64,
     pub max_spread_bps: Decimal,
     pub max_abs_ret_150ms_bps: Decimal,
+}
+
+fn default_lighter_max_ws_age_ms() -> u64 {
+    5_000
 }
 
 #[derive(Debug, Clone, Deserialize)]

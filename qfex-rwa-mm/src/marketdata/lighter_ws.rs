@@ -4,6 +4,7 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
@@ -23,12 +24,16 @@ const RET_MAX_LOOKBACK_MS: u64 = 1_000;
 
 /// 快锚实时信号（供报价引擎做跳价撤单、基差偏离防御与连续参考 mid）
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct FastAnchorSignal {
     pub mid: Decimal,
     pub spread_bps: Decimal,
     /// 带符号 150ms 收益率（bps）：(mid_now - mid_150ms_ago) / mid_150ms_ago * 10_000
     pub ret_150ms_bps: Decimal,
+    /// 该标的最后一次盘口更新距今毫秒数（盘口安静时会自然增长，不代表断线）
     pub age_ms: u64,
+    /// 整条 Lighter WS 连接最后一次收到任意消息/心跳距今毫秒数（真正判定断流）
+    pub ws_age_ms: u64,
 }
 
 /// 单个 Lighter 标的的本地自愈订单簿（带 begin_nonce 连续性校验与 150ms 收益率滑窗）
@@ -137,7 +142,7 @@ impl LighterLocalBook {
         }
     }
 
-    pub fn to_signal(&self, now_ms: u64) -> Option<FastAnchorSignal> {
+    pub fn to_signal(&self, now_ms: u64, ws_age_ms: u64) -> Option<FastAnchorSignal> {
         if !self.initialized || self.last_recv_ms == 0 {
             return None;
         }
@@ -150,24 +155,29 @@ impl LighterLocalBook {
         let spread_bps = ((ba - bb) / mid) * Decimal::from(10_000);
         let age_ms = now_ms.saturating_sub(self.last_recv_ms);
 
-        let target_ts = self.last_recv_ms.saturating_sub(RET_WINDOW_MS);
-        let mut ref_mid: Option<Decimal> = None;
-        for &(t, m) in self.mid_history.iter().rev() {
-            let dt = self.last_recv_ms.saturating_sub(t);
-            if dt > RET_MAX_LOOKBACK_MS {
-                break;
+        // 若该标的过去 150ms 内完全无盘口变动，150ms 收益率应归零，避免旧跳价残留导致反复误撤单
+        let ret_150ms_bps = if age_ms > RET_WINDOW_MS {
+            Decimal::ZERO
+        } else {
+            let target_ts = now_ms.saturating_sub(RET_WINDOW_MS);
+            let mut ref_mid: Option<Decimal> = None;
+            for &(t, m) in self.mid_history.iter().rev() {
+                let dt = now_ms.saturating_sub(t);
+                if dt > RET_MAX_LOOKBACK_MS {
+                    break;
+                }
+                if t <= target_ts {
+                    ref_mid = Some(m);
+                    break;
+                }
+                if dt >= RET_MIN_WARMUP_MS {
+                    ref_mid = Some(m);
+                }
             }
-            if t <= target_ts {
-                ref_mid = Some(m);
-                break;
+            match ref_mid {
+                Some(m0) if m0 > Decimal::ZERO => ((mid - m0) / m0) * Decimal::from(10_000),
+                _ => Decimal::ZERO,
             }
-            if dt >= RET_MIN_WARMUP_MS {
-                ref_mid = Some(m);
-            }
-        }
-        let ret_150ms_bps = match ref_mid {
-            Some(m0) if m0 > Decimal::ZERO => ((mid - m0) / m0) * Decimal::from(10_000),
-            _ => Decimal::ZERO,
         };
 
         Some(FastAnchorSignal {
@@ -175,6 +185,7 @@ impl LighterLocalBook {
             spread_bps,
             ret_150ms_bps,
             age_ms,
+            ws_age_ms,
         })
     }
 }
@@ -183,6 +194,7 @@ impl LighterLocalBook {
 #[derive(Debug, Default)]
 pub struct LighterMarketStore {
     books: RwLock<HashMap<String, LighterLocalBook>>,
+    last_ws_recv_ms: AtomicU64,
 }
 
 impl LighterMarketStore {
@@ -193,10 +205,16 @@ impl LighterMarketStore {
         }
         Arc::new(Self {
             books: RwLock::new(map),
+            last_ws_recv_ms: AtomicU64::new(0),
         })
     }
 
+    pub fn touch_ws(&self, recv_ms: u64) {
+        self.last_ws_recv_ms.store(recv_ms, Ordering::Relaxed);
+    }
+
     pub async fn reset_all(&self) {
+        self.last_ws_recv_ms.store(0, Ordering::Relaxed);
         let mut guard = self.books.write().await;
         for book in guard.values_mut() {
             book.reset();
@@ -204,8 +222,13 @@ impl LighterMarketStore {
     }
 
     pub async fn get_signal(&self, symbol: &str, now_ms: u64) -> Option<FastAnchorSignal> {
+        let last_ws = self.last_ws_recv_ms.load(Ordering::Relaxed);
+        if last_ws == 0 {
+            return None;
+        }
+        let ws_age_ms = now_ms.saturating_sub(last_ws);
         let guard = self.books.read().await;
-        guard.get(symbol)?.to_signal(now_ms)
+        guard.get(symbol)?.to_signal(now_ms, ws_age_ms)
     }
 
     pub async fn apply_ws_message(
@@ -418,9 +441,10 @@ pub fn spawn_lighter_ws_task(
 
                     let rotate_sleep = tokio::time::sleep(Duration::from_secs(22 * 3600));
                     tokio::pin!(rotate_sleep);
-                    let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+                    // 每 2s 主动发一次应用层 ping，确保盘口安静时 ws_age_ms 依然精确反映连接活性
+                    let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
                     ping_interval.tick().await;
-                    let idle = tokio::time::sleep(Duration::from_secs(45));
+                    let idle = tokio::time::sleep(Duration::from_secs(15));
                     tokio::pin!(idle);
 
                     loop {
@@ -438,20 +462,21 @@ pub fn spawn_lighter_ws_task(
                                 }
                             }
                             _ = &mut idle => {
-                                warn!("Lighter WS idle timeout (45s); reconnecting");
+                                warn!("Lighter WS idle timeout (15s); reconnecting");
                                 let _ = ws.close(None).await;
                                 break;
                             }
                             msg = ws.next() => {
-                                idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(45));
+                                idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(15));
                                 match msg {
                                     Some(Ok(Message::Text(txt))) => {
+                                        let recv_ms = now_ms();
+                                        store.touch_ws(recv_ms);
                                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                                             if val.get("type").and_then(Value::as_str) == Some("ping") {
                                                 let _ = ws.send(Message::Text(json!({"type":"pong"}).to_string())).await;
                                                 continue;
                                             }
-                                            let recv_ms = now_ms();
                                             let (wake, resub_id) = store
                                                 .apply_ws_message(&val, &id_to_symbol, recv_ms)
                                                 .await;
@@ -467,9 +492,11 @@ pub fn spawn_lighter_ws_task(
                                         }
                                     }
                                     Some(Ok(Message::Ping(p))) => {
+                                        store.touch_ws(now_ms());
                                         let _ = ws.send(Message::Pong(p)).await;
                                     }
                                     Some(Ok(Message::Pong(_))) => {
+                                        store.touch_ws(now_ms());
                                         debug!("Lighter WS pong");
                                     }
                                     Some(Ok(Message::Close(f))) => {
@@ -523,9 +550,15 @@ mod tests {
             "asks": [{"price": "100.04", "size": "0"}, {"price": "100.14", "size": "5"}]
         });
         assert!(book.apply_delta(&d1, 1_160));
-        let sig = book.to_signal(1_170).unwrap();
+        let sig = book.to_signal(1_170, 5).unwrap();
         assert_eq!(sig.age_ms, 10);
+        assert_eq!(sig.ws_age_ms, 5);
         assert!(sig.ret_150ms_bps > Decimal::from(9) && sig.ret_150ms_bps < Decimal::from(11));
+
+        // 盘口安静超过 150ms 后（但 WS 连接仍活），ret_150ms_bps 必须归零，不再重复触发旧跳价
+        let quiet_sig = book.to_signal(1_500, 10).unwrap();
+        assert_eq!(quiet_sig.age_ms, 340);
+        assert_eq!(quiet_sig.ret_150ms_bps, Decimal::ZERO);
 
         // 断层 delta：begin_nonce != 101 -> 重置并返回 false
         let bad = json!({

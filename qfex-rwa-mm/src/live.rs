@@ -343,7 +343,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                     Ok(ExecEvent::Fill(fill)) => {
                         let now = now_ms();
                         let ref_mid = match lighter_store.get_signal(&fill.symbol, now).await {
-                            Some(sig) if sig.age_ms <= 500 => Some(sig.mid),
+                            Some(sig) if sig.ws_age_ms <= filter_cfg.max_ws_age_ms => Some(sig.mid),
                             _ => qfex_store.get(&fill.symbol).await.map(|b| b.mid()),
                         };
                         let ev_json = {
@@ -410,7 +410,7 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 let mut mids: HashMap<String, Decimal> = HashMap::new();
                 for sym in &symbols {
                     if let Some(sig) = lighter_store.get_signal(sym, now).await {
-                        if sig.age_ms <= 800 {
+                        if sig.ws_age_ms <= filter_cfg.max_ws_age_ms {
                             mids.insert(sym.clone(), sig.mid);
                             continue;
                         }
@@ -493,7 +493,9 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
 
             // 更新 60s 基差 EMA
             if let Some(ref sig) = lighter_sig {
-                if sig.age_ms <= filter_cfg.max_age_ms && sig.spread_bps <= filter_cfg.max_spread_bps {
+                if sig.ws_age_ms <= filter_cfg.max_ws_age_ms
+                    && sig.spread_bps <= filter_cfg.max_spread_bps
+                {
                     let dt = if tracker.last_basis_ts_ms == 0 {
                         0.0
                     } else {
@@ -541,6 +543,10 @@ pub async fn run_live(env: NetworkEnv, cfg: &AppConfig) -> Result<()> {
                 is_rth,
             ) {
                 QuoteAction::CancelAllHalt { reason } => {
+                    if reason.starts_with("LIGHTER_") {
+                        counters.lighter_invalid_ticks.fetch_add(1, Ordering::Relaxed);
+                        counters.lighter_offline_halts.fetch_add(1, Ordering::Relaxed);
+                    }
                     if tracker.last_halt_reason != Some(reason) {
                         warn!(symbol = %sym, reason = reason, "per-market halt active; cancelling open orders");
                         tracker.last_halt_reason = Some(reason);

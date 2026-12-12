@@ -21,6 +21,8 @@ require_lighter_online = true
 
 [lighter_filter]
 max_age_ms = 500
+# 真正判定 Lighter WS 断流的心跳超时阈值（ms）；单标的盘口安静不触发误离线
+max_ws_age_ms = 5000
 max_spread_bps = "8.0"
 max_abs_ret_150ms_bps = "25.0"
 
