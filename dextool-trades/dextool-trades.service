@@ -1,0 +1,30 @@
+[Unit]
+Description=DEXTool Lighter and QFEX public trade recorder
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=8
+
+[Service]
+Type=simple
+WorkingDirectory=/root/dextool
+ExecStart=/root/dextool/.venv/bin/python -B -u /root/dextool/record_trades.py
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=45
+Nice=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/root/dextool/data/trades
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Environment=OPENBLAS_NUM_THREADS=1
+
+[Install]
+WantedBy=multi-user.target
